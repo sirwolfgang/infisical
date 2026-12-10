@@ -29,8 +29,11 @@ import {
   WINDOWS_CERTIFICATE_STORE_MAX_BINDINGS,
   WINDOWS_CERTIFICATE_STORE_MAX_KEY_ACCOUNTS,
   WINDOWS_CERTIFICATE_STORE_UNAVAILABLE_HOST_COMMAND_VARIABLES,
+  WINDOWS_RUN_COMMAND_MAX_CHARS,
+  WINDOWS_STORE_RESERVED_CERTIFICATE_CHARS,
   WindowsCertificateStoreName
 } from "./windows-certificate-store-pki-sync-constants";
+import { buildStoreInstallScript } from "./windows-certificate-store-pki-sync-script";
 
 // IIS site names are free text. They reach PowerShell as single-quoted literals, so only control
 // characters need keeping out.
@@ -114,7 +117,8 @@ export const WindowsCertificateStorePkiSyncConfigSchema = z.object({
     .describe("CA certificate (PEM) used to verify a self-signed WinRM HTTPS listener (HTTPS only).")
 });
 
-export const WindowsCertificateStorePkiSyncOptionsSchema = z.object({
+// The fields alone, without the check that they fit in one script, for the schemas that take a partial set.
+export const WindowsCertificateStorePkiSyncOptionsFieldsSchema = z.object({
   canRemoveCertificates: z
     .boolean()
     .default(false)
@@ -159,7 +163,7 @@ export const WindowsCertificateStorePkiSyncOptionsSchema = z.object({
       });
     })
     .describe(
-      "IIS HTTPS bindings to serve the certificate on. A sync with bindings holds exactly one certificate. A binding removed from this list is released on the next sync: its SSL certificate is cleared, and the binding is removed from the site if this sync added it. A binding is released only while it still has a certificate this sync installed: one that now has another certificate, or none, is left as it is. A binding is also left as it is while a binding still listed uses the same SSL certificate entry: the same IP address and port without SNI, or the same hostname and port with SNI. Leave empty to import into the store without listing bindings; on renewal, IIS bindings that served the old certificate still switch."
+      "IIS HTTPS bindings to serve the certificate on. A sync with bindings holds exactly one certificate. A binding that serves a certificate IIS set but this sync didn't install gets the sync's certificate in its place; a certificate another program set on the port is never replaced. A binding removed from this list is released on the next sync: it gets back the certificate the sync replaced on it, if that is still in its store, or has its SSL certificate cleared, and it is removed from the site if this sync added it. A binding is released only while it still has a certificate this sync installed: one that now has another certificate, or none, is left as it is. A binding with no certificate to get back keeps its SSL certificate while another IIS binding uses the same SSL certificate entry: the same IP address and port without SNI, or the same hostname and port with SNI. Leave empty to import into the store without listing bindings; on renewal, IIS bindings that served the old certificate still switch."
     ),
   healthCheckCommand: StoreHostCommandSchema,
   postSyncCommand: StoreHostCommandSchema,
@@ -167,6 +171,43 @@ export const WindowsCertificateStorePkiSyncOptionsSchema = z.object({
     "Certificate name schema must resolve to a name of 1-200 characters using only letters, digits, dots (.), dashes (-), and underscores (_). Available placeholders: {{certificateId}}, {{shortCertificateId}}, {{profileId}}, {{applicationId}}, {{applicationName}}, {{commonName}}. A schema with no placeholder can be linked to only one certificate."
   ).describe("The friendly name given to each certificate in the store.")
 });
+
+// Each binding and key access account is written into the install script, which the Gateway takes only up to
+// WINDOWS_RUN_COMMAND_MAX_CHARS. The certificate isn't known when the settings are saved, so room is left for a large
+// one (WINDOWS_STORE_RESERVED_CERTIFICATE_CHARS).
+export const findWindowsStoreOptionsTooLongMessage = (options: {
+  iisBindings?: z.infer<typeof WindowsIisBindingSchema>[];
+  privateKeyAccess?: { identity: string }[];
+}) => {
+  const placeholderThumbprint = "0".repeat(40);
+  const { length } = buildStoreInstallScript({
+    pfxBase64: "A".repeat(WINDOWS_STORE_RESERVED_CERTIFICATE_CHARS),
+    secretFile: `infisical-pki-sync-${"0".repeat(36)}-${"0".repeat(32)}`,
+    thumbprint: placeholderThumbprint,
+    store: WindowsCertificateStoreName.WebHosting,
+    friendlyName: "x".repeat(200),
+    allowExport: false,
+    accounts: (options.privateKeyAccess ?? []).map(({ identity }) => identity),
+    revoke: [],
+    bindings: options.iisBindings ?? [],
+    chain: [],
+    managed: [placeholderThumbprint, placeholderThumbprint],
+    replaces: [placeholderThumbprint, placeholderThumbprint]
+  });
+  if (length <= WINDOWS_RUN_COMMAND_MAX_CHARS) return undefined;
+  return `These IIS bindings and key access accounts don't fit in one command to the server: with room for the certificate, the script would be ${length} of the ${WINDOWS_RUN_COMMAND_MAX_CHARS} characters the Gateway accepts. Remove bindings or accounts, or shorten their site names and hostnames.`;
+};
+
+export const WindowsCertificateStorePkiSyncOptionsSchema =
+  WindowsCertificateStorePkiSyncOptionsFieldsSchema.superRefine((options, ctx) => {
+    const message = findWindowsStoreOptionsTooLongMessage(options);
+    if (message) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["iisBindings"], message });
+  });
+
+// An update names only the options it changes: the service merges them over the stored ones. Defaults are left out,
+// so an option the request doesn't send keeps its stored value instead of being reset.
+export const UpdateWindowsCertificateStorePkiSyncOptionsSchema =
+  WindowsCertificateStorePkiSyncOptionsFieldsSchema.partial();
 
 export const WindowsCertificateStorePkiSyncSchema = PkiSyncSchema.extend({
   destination: z.literal(PkiSync.WindowsCertificateStore),
@@ -195,7 +236,9 @@ export const UpdateWindowsCertificateStorePkiSyncSchema = z.object({
   description: pkiDescriptionSchema.optional(),
   isAutoSyncEnabled: z.boolean().optional(),
   destinationConfig: WindowsCertificateStorePkiSyncConfigSchema.optional(),
-  syncOptions: WindowsCertificateStorePkiSyncOptionsSchema.optional(),
+  syncOptions: UpdateWindowsCertificateStorePkiSyncOptionsSchema.optional().describe(
+    "The options to change. An option left out keeps its current value; send an empty list to clear iisBindings or privateKeyAccess."
+  ),
   subscriberId: SubscriberIdSchema,
   connectionId: ConnectionIdSchema.optional(),
   filters: UpdatePkiSyncFiltersField
@@ -212,7 +255,7 @@ export const WindowsCertificateStorePkiSyncListItemSchema = z.object({
 
 export const WindowsCertificateStorePkiSyncHealthCheckTestSchema = BaseHealthCheckTestSchema.extend({
   destinationConfig: WindowsCertificateStorePkiSyncConfigSchema,
-  syncOptions: WindowsCertificateStorePkiSyncOptionsSchema.partial()
+  syncOptions: WindowsCertificateStorePkiSyncOptionsFieldsSchema.partial()
 });
 
 // What the sync has put on the server, kept on the sync (pki_syncs.destinationState) rather than on certificate
@@ -235,7 +278,9 @@ export const WindowsCertificateStoreDestinationStateSchema = z.object({
       port: z.number(),
       hostname: z.string().default(""),
       sni: z.boolean(),
-      created: z.boolean().default(false)
+      created: z.boolean().default(false),
+      // The certificate IIS served on the binding before the sync replaced it, put back when the binding is released.
+      previous: z.object({ thumbprint: z.string(), store: z.string() }).nullish()
     })
     .array()
     .default([]),

@@ -88,8 +88,13 @@ import {
   TPkiSyncSyncResult,
   TPkiSyncWithCredentials
 } from "./pki-sync-types";
-import { WINDOWS_CERTIFICATE_STORE_PKI_SYNC_LIST_OPTION, WindowsIisBindingSchema } from "./windows-certificate-store";
 import {
+  findWindowsStoreOptionsTooLongMessage,
+  WINDOWS_CERTIFICATE_STORE_PKI_SYNC_LIST_OPTION,
+  WindowsIisBindingSchema
+} from "./windows-certificate-store";
+import {
+  assertWindowsCertificateStoreUnlinkKeepsBindingCertificate,
   ONE_CERTIFICATE_WITH_BINDINGS_MESSAGE,
   runWindowsCertificateStoreHealthCheck,
   testWindowsCertificateStoreReachability,
@@ -167,7 +172,8 @@ type TPkiSyncUnlinkAssertion = (args: {
 }) => void;
 
 const PKI_SYNC_UNLINK_ASSERTIONS: Partial<Record<PkiSync, TPkiSyncUnlinkAssertion>> = {
-  [PkiSync.PaloAltoNetworksSslTlsProfile]: assertPaloAltoNetworksUnlinkKeepsProfileCertificate
+  [PkiSync.PaloAltoNetworksSslTlsProfile]: assertPaloAltoNetworksUnlinkKeepsProfileCertificate,
+  [PkiSync.WindowsCertificateStore]: assertWindowsCertificateStoreUnlinkKeepsBindingCertificate
 };
 
 export const getPkiSyncUnlinkAssertion = (destination: PkiSync) => PKI_SYNC_UNLINK_ASSERTIONS[destination];
@@ -207,6 +213,24 @@ export const resolvePkiSyncDestinationConfigUpdate = (
   }
 
   return nextConfig;
+};
+
+// The sync options an update saves. A Windows Server IIS sync's update names only the options it changes, so they are
+// merged over the stored ones and an option left out keeps its value. Every other destination saves what was sent.
+export const resolvePkiSyncOptionsUpdate = (
+  destination: PkiSync,
+  storedOptions: Record<string, unknown>,
+  nextOptions: Record<string, unknown>
+): Record<string, unknown> => {
+  if (destination !== PkiSync.WindowsCertificateStore) return nextOptions;
+
+  const merged = {
+    ...storedOptions,
+    ...Object.fromEntries(Object.entries(nextOptions).filter(([, value]) => value !== undefined))
+  };
+  const tooLong = findWindowsStoreOptionsTooLongMessage(merged);
+  if (tooLong) throw new BadRequestError({ message: tooLong });
+  return merged;
 };
 
 export const matchesSchema = <T extends ZodSchema>(schema: T, data: unknown): data is z.infer<T> => {
@@ -342,7 +366,7 @@ export const PkiSyncFns = {
       kmsDataKeyService: TKmsDataKeyService;
       certificateDAL: TCertificateDALFactory;
       certificateSyncDAL: TCertificateSyncDALFactory;
-      pkiSyncDAL: Pick<TPkiSyncDALFactory, "findById" | "updateById" | "primaryNode">;
+      pkiSyncDAL: Pick<TPkiSyncDALFactory, "find" | "findById" | "updateById" | "primaryNode">;
       gatewayV2Service?: Pick<TGatewayV2ServiceFactory, "getPlatformConnectionDetailsByGatewayId" | "getGatewayById">;
       gatewayPoolService?: Pick<TGatewayPoolServiceFactory, "resolveEffectiveGatewayId">;
       keyStore: Pick<TKeyStoreFactory, "getItem" | "setItemWithExpiry">;
@@ -664,7 +688,7 @@ export const PkiSyncFns = {
       certificateDAL: TCertificateDALFactory;
       certificateMap: TCertificateMap;
       removalOptions?: TPkiSyncRemovalOptions;
-      pkiSyncDAL: Pick<TPkiSyncDALFactory, "findById" | "updateById" | "primaryNode">;
+      pkiSyncDAL: Pick<TPkiSyncDALFactory, "find" | "findById" | "updateById" | "primaryNode">;
       gatewayV2Service?: Pick<TGatewayV2ServiceFactory, "getPlatformConnectionDetailsByGatewayId" | "getGatewayById">;
       gatewayPoolService?: Pick<TGatewayPoolServiceFactory, "resolveEffectiveGatewayId">;
       keyStore: Pick<TKeyStoreFactory, "getItem" | "setItemWithExpiry">;

@@ -63,7 +63,8 @@ import {
   getPkiSyncProviderCapabilities,
   getPkiSyncUnlinkAssertion,
   listPkiSyncOptions,
-  resolvePkiSyncDestinationConfigUpdate
+  resolvePkiSyncDestinationConfigUpdate,
+  resolvePkiSyncOptionsUpdate
 } from "./pki-sync-fns";
 import {
   applyHealthCheckCommandUpdate,
@@ -950,7 +951,13 @@ export const pkiSyncServiceFactory = ({
       }
 
       resolvedSyncOptions = applyHealthCheckCommandUpdate(
-        applyPostSyncCommandUpdate({ ...providerCapabilities, ...syncOptions }, storedSyncOptions?.postSyncCommand),
+        applyPostSyncCommandUpdate(
+          {
+            ...providerCapabilities,
+            ...resolvePkiSyncOptionsUpdate(pkiSync.destination as PkiSync, storedSyncOptions ?? {}, syncOptions)
+          },
+          storedSyncOptions?.postSyncCommand
+        ),
         storedSyncOptions?.healthCheckCommand
       );
       $assertExportOptionsAllowed(resolvedSyncOptions);

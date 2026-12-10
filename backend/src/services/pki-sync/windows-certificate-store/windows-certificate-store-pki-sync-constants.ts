@@ -32,6 +32,14 @@ export const WINDOWS_RUN_COMMAND_MAX_CHARS = 32768;
 // The Gateway's ceiling for one run-command (maxWinrmCommandTimeout in the CLI).
 export const WINDOWS_STORE_COMMAND_TIMEOUT_MS = 90_000;
 
+// Seconds into the install script after which it stops switching and checking bindings and puts them back, so the
+// rollback finishes inside WINDOWS_STORE_COMMAND_TIMEOUT_MS. Counted from the start of the script, not of the check.
+export const WINDOWS_STORE_SWITCH_DEADLINE_SECONDS = 60;
+
+// Room a settings check leaves in the install script for the certificate file and its intermediates: a 4096-bit RSA
+// .pfx and one 4096-bit intermediate, base64-encoded, take about 7,700 characters.
+export const WINDOWS_STORE_RESERVED_CERTIFICATE_CHARS = 8_000;
+
 // A script longer than 2048 characters needs this Gateway version; earlier ones reject it.
 export const WINDOWS_CERTIFICATE_STORE_MIN_GATEWAY_VERSION = "v0.43.124";
 

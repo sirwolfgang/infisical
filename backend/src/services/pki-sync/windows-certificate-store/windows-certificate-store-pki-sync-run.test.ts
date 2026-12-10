@@ -80,7 +80,9 @@ const harness = ({
   removeResult = {},
   installResult = {},
   installExit,
-  accounts = []
+  accounts = [],
+  otherSyncs = [],
+  canRemoveCertificates = false
 }: {
   bindings: (typeof shop)[];
   rows: TRow[];
@@ -92,6 +94,9 @@ const harness = ({
   // An install script that exits with an error, and what it printed before it did.
   installExit?: { stderr: string; report?: Record<string, unknown> };
   accounts?: string[];
+  // Other Windows Server IIS syncs on the same connection.
+  otherSyncs?: Array<{ id: string; name: string; destinationConfig: unknown; syncOptions: unknown }>;
+  canRemoveCertificates?: boolean;
 }) => {
   const syncRow: Record<string, unknown> = {
     id: "sync",
@@ -113,6 +118,7 @@ const harness = ({
       ? {
           createdBindings: [],
           unboundBindings: [],
+          replacedForeign: [],
           deleted: [],
           stillBound: [],
           undeletable: [],
@@ -146,6 +152,10 @@ const harness = ({
   };
   const pkiSyncDAL = {
     primaryNode: () => PRIMARY,
+    find: vi.fn(async () => [
+      { id: "sync", name: "this", destinationConfig: { host: "web-01" }, syncOptions: {} },
+      ...otherSyncs
+    ]),
     findById: vi.fn(async () => syncRow),
     updateById: vi.fn(async (_id: string, patch: Record<string, unknown>) => {
       Object.assign(syncRow, patch);
@@ -163,10 +173,11 @@ const harness = ({
 
   const pkiSync = {
     id: "sync",
-    destinationConfig: { store: "My" },
+    connectionId: "connection",
+    destinationConfig: { store: "My", host: "web-01" },
     syncOptions: {
       iisBindings: bindings,
-      canRemoveCertificates: false,
+      canRemoveCertificates,
       privateKeyAccess: accounts.map((identity) => ({ identity }))
     }
   } as unknown as TPkiSyncWithCredentials;
@@ -292,11 +303,42 @@ describe("Windows Server IIS sync run", () => {
     expect(bound.scripts.find((script) => script.pfx)?.replaces?.sort()).toEqual(["A".repeat(40), "B".repeat(40)]);
   });
 
-  test("a removal a binding refuses unlinks the certificate, keeps its copy marked, and the next sync finishes it", async () => {
+  test("removing the certificate the sync's own bindings serve is refused before anything changes", async () => {
     const rows = [{ id: "row-1", certificateId: "c1", externalIdentifier: oldCert.thumbprint }];
     const record = { installed: [{ thumbprint: oldCert.thumbprint, store: "My", certificateId: "c1" }], bindings: [] };
 
-    const removal = harness({ bindings: [shop], rows, record, removeResult: { stillBound: [0] } });
+    const removal = harness({ bindings: [shop], rows, record });
+    await expect(
+      removal.factory.removeCertificates(removal.pkiSync, ["shop"], {
+        certificateMap: asMap({ shop: { issued: oldCert, certificateId: "c1" } })
+      })
+    ).rejects.toThrow(
+      "The sync's IIS bindings serve this certificate (https *:443 on site 'shop'), so nothing was removed."
+    );
+    expect(removal.certificateSyncDAL.removeCertificates).not.toHaveBeenCalled();
+    expect(removal.pkiSyncDAL.updateById).not.toHaveBeenCalled();
+    expect(executeWinRMGatewayOperation).not.toHaveBeenCalled();
+  });
+
+  test("removing a certificate while another linked certificate replaces it on the bindings goes ahead", async () => {
+    const rows = [
+      { id: "row-1", certificateId: "c1", externalIdentifier: oldCert.thumbprint },
+      { id: "row-2", certificateId: "c2" }
+    ];
+    const record = { installed: [{ thumbprint: oldCert.thumbprint, store: "My", certificateId: "c1" }], bindings: [] };
+
+    const removal = harness({ bindings: [shop], rows, record, removeResult: { deleted: [0] } });
+    await removal.factory.removeCertificates(removal.pkiSync, ["shop"], {
+      certificateMap: asMap({ shop: { issued: oldCert, certificateId: "c1" } })
+    });
+    expect(removal.certificateSyncDAL.removeCertificates).toHaveBeenCalledWith("sync", ["c1"]);
+  });
+
+  test("a removal a binding outside the sync refuses unlinks the certificate, keeps its copy marked, and the next sync finishes it", async () => {
+    const rows = [{ id: "row-1", certificateId: "c1", externalIdentifier: oldCert.thumbprint }];
+    const record = { installed: [{ thumbprint: oldCert.thumbprint, store: "My", certificateId: "c1" }], bindings: [] };
+
+    const removal = harness({ bindings: [], rows, record, removeResult: { stillBound: [0] } });
     await expect(
       removal.factory.removeCertificates(removal.pkiSync, ["shop"], {
         certificateMap: asMap({ shop: { issued: oldCert, certificateId: "c1" } })
@@ -306,7 +348,7 @@ describe("Windows Server IIS sync run", () => {
     expect(removal.savedRecord().installed).toEqual([{ ...record.installed[0], removalRequested: true }]);
 
     const next = harness({
-      bindings: [shop],
+      bindings: [],
       rows: [],
       record: removal.savedRecord(),
       removeStatus: PkiSyncStatus.Failed,
@@ -355,7 +397,7 @@ describe("Windows Server IIS sync run", () => {
     );
 
     expect(executeWinRMGatewayOperation).not.toHaveBeenCalled();
-    expect(result.details?.failedUploads?.[0].error).toContain("too large to send through the Gateway");
+    expect(result.details?.failedUploads?.[0].error).toContain("too long to send through the Gateway");
   });
 
   test("an account taken out of the settings loses key access on the next sync, and the record follows", async () => {
@@ -575,5 +617,119 @@ describe("Windows Server IIS sync run", () => {
     const serving = harness({ bindings: [shop], rows, record });
     await serving.factory.syncCertificates(serving.pkiSync, asMap({ shop: { issued: newCert, certificateId: "c2" } }));
     expect(serving.savedRecord().bindings.map((binding) => binding.created)).toEqual([true]);
+  });
+  test("a certificate that can never install doesn't hold back cleanup of the others", async () => {
+    const ecKey = nodeCrypto
+      .generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+      .privateKey.export({ format: "pem", type: "pkcs8" })
+      .toString();
+    const run = harness({
+      bindings: [],
+      rows: [
+        { id: "row-1", certificateId: "c1", externalIdentifier: oldCert.thumbprint },
+        { id: "row-2", certificateId: "c2", externalIdentifier: oldCert.thumbprint },
+        { id: "row-9", certificateId: "c9" }
+      ],
+      record: { installed: [{ thumbprint: oldCert.thumbprint, store: "My", certificateId: "c1" }], bindings: [] },
+      renewed: ["c1"],
+      removeResult: { deleted: [0] }
+    });
+    const result = await run.factory.syncCertificates(run.pkiSync, {
+      ...asMap({ shop: { issued: newCert, certificateId: "c2" } }),
+      ec: { cert: newCert.cert, privateKey: ecKey, certificateId: "c9" }
+    } as unknown as TCertificateMap);
+
+    expect(result.details?.failedUploads?.[0].error).toContain("supports RSA certificates only");
+    expect(run.scripts.find((script) => script.retire)?.retire?.map((entry) => entry.thumbprint)).toEqual([
+      oldCert.thumbprint
+    ]);
+    expect(run.savedRecord().installed.map((entry) => entry.thumbprint)).toEqual([newCert.thumbprint]);
+  });
+
+  test("a certificate that can never install keeps the copy it would replace", async () => {
+    const ecKey = nodeCrypto
+      .generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+      .privateKey.export({ format: "pem", type: "pkcs8" })
+      .toString();
+    const run = harness({
+      bindings: [],
+      rows: [{ id: "row-9", certificateId: "c9", externalIdentifier: oldCert.thumbprint }],
+      record: { installed: [{ thumbprint: oldCert.thumbprint, store: "My", certificateId: "c1" }], bindings: [] },
+      renewed: ["c1"],
+      canRemoveCertificates: true
+    });
+    await run.factory.syncCertificates(run.pkiSync, {
+      ec: { cert: newCert.cert, privateKey: ecKey, certificateId: "c9" }
+    } as unknown as TCertificateMap);
+
+    expect(run.scripts.find((script) => script.retire)).toBeUndefined();
+    expect(run.savedRecord().installed.map((entry) => entry.thumbprint)).toEqual([oldCert.thumbprint]);
+  });
+
+  test("a certificate IIS set that the sync replaces is recorded, and put back when the binding leaves the sync", async () => {
+    const foreign = { thumbprint: "F".repeat(40), store: "My" };
+    const run = harness({
+      bindings: [shop],
+      rows: [{ id: "row-1", certificateId: "c1" }],
+      record: { installed: [], bindings: [] },
+      installResult: { replacedForeign: [{ index: 0, ...foreign }] }
+    });
+    await run.factory.syncCertificates(run.pkiSync, asMap({ shop: { issued: oldCert, certificateId: "c1" } }));
+    expect(run.savedRecord().bindings).toEqual([{ ...shop, created: false, previous: foreign }]);
+
+    const again = harness({
+      bindings: [shop],
+      rows: [{ id: "row-1", certificateId: "c1", externalIdentifier: oldCert.thumbprint }],
+      record: run.savedRecord()
+    });
+    await again.factory.syncCertificates(again.pkiSync, asMap({ shop: { issued: oldCert, certificateId: "c1" } }));
+    expect(again.savedRecord().bindings).toEqual([{ ...shop, created: false, previous: foreign }]);
+
+    const released = harness({
+      bindings: [],
+      rows: [{ id: "row-1", certificateId: "c1", externalIdentifier: oldCert.thumbprint }],
+      record: again.savedRecord()
+    });
+    await released.factory.syncCertificates(
+      released.pkiSync,
+      asMap({ shop: { issued: oldCert, certificateId: "c1" } })
+    );
+    const remove = released.scripts.find((script) => script.release?.length) as unknown as {
+      release: Array<{ previous: unknown }>;
+    };
+    expect(remove.release[0].previous).toEqual(foreign);
+  });
+
+  test("a binding another sync on the same server also lists is refused before anything is sent", async () => {
+    const otherSync = (host: string) => ({
+      id: "other",
+      name: "legacy-shop",
+      destinationConfig: { host },
+      syncOptions: { iisBindings: [{ ...shop, siteName: "blog", hostname: "blog.example.com" }] }
+    });
+    const clash = harness({
+      bindings: [shop],
+      rows: [{ id: "row-1", certificateId: "c1" }],
+      record: { installed: [], bindings: [] },
+      otherSyncs: [otherSync("WEB-01")]
+    });
+    await expect(
+      clash.factory.syncCertificates(clash.pkiSync, asMap({ shop: { issued: oldCert, certificateId: "c1" } }))
+    ).rejects.toThrow(
+      "Binding https *:443 on site 'shop' uses the same SSL certificate entry as a binding of sync 'legacy-shop'"
+    );
+    expect(executeWinRMGatewayOperation).not.toHaveBeenCalled();
+
+    const elsewhere = harness({
+      bindings: [shop],
+      rows: [{ id: "row-1", certificateId: "c1" }],
+      record: { installed: [], bindings: [] },
+      otherSyncs: [otherSync("web-02")]
+    });
+    const result = await elsewhere.factory.syncCertificates(
+      elsewhere.pkiSync,
+      asMap({ shop: { issued: oldCert, certificateId: "c1" } })
+    );
+    expect(result.uploaded).toBe(1);
   });
 });

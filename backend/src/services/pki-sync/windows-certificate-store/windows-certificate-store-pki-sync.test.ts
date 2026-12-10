@@ -1,9 +1,16 @@
+import nodeCrypto from "node:crypto";
+
+import * as x509 from "@peculiar/x509";
+
 import { PkiSync } from "../pki-sync-enums";
 import {
   assertPkiSyncCanHoldCertificateCount,
   doesPkiSyncRunKeepLocksAlive,
   getPkiSyncCertificateCap,
-  isPkiSyncSerialisedPerConnection
+  getPkiSyncProviderCapabilities,
+  getPkiSyncUnlinkAssertion,
+  isPkiSyncSerialisedPerConnection,
+  resolvePkiSyncOptionsUpdate
 } from "../pki-sync-fns";
 import { buildHostCommandContext, HostCommandKind } from "../pki-sync-host-command-fns";
 import {
@@ -11,6 +18,7 @@ import {
   WINDOWS_RUN_COMMAND_MAX_CHARS
 } from "./windows-certificate-store-pki-sync-constants";
 import {
+  intermediateCertificates,
   planBindingRelease,
   planInstalledCleanup,
   readDestinationState,
@@ -45,6 +53,7 @@ const installInput = {
   accounts: ["CORP\\svc-web"],
   revoke: ["CORP\\svc-old"],
   bindings: [{ ...binding, hostname: "" }],
+  chain: [] as string[],
   managed: [],
   replaces: []
 };
@@ -176,7 +185,13 @@ describe("Windows Server IIS scripts", () => {
     expect(script).toContain(".Wait(3000)");
     expect(script).toContain("$stream.ReadTimeout = 3000");
     expect(script).toContain("$stream.WriteTimeout = 3000");
-    expect(script).toContain("$verifyClock.Elapsed.TotalSeconds -lt 60");
+    // The deadline is counted from the start of the script, and checked before every switch and every check.
+    expect(script).toContain("$RunClock = [Diagnostics.Stopwatch]::StartNew()");
+    expect(script).toContain("$Deadline = 60");
+    expect(script.indexOf("$RunClock = [Diagnostics.Stopwatch]::StartNew()")).toBeLessThan(
+      script.indexOf("$Bindings = @(")
+    );
+    expect(script.split("if ($RunClock.Elapsed.TotalSeconds -ge $Deadline) { throw $OutOfTime }").length - 1).toBe(3);
     expect(script).not.toContain("$tcp.Connect(");
   });
 
@@ -270,7 +285,7 @@ describe("Windows Server IIS scripts", () => {
   test("the install script reports what it changed even when a later step fails", () => {
     const script = buildStoreInstallScript(installInput);
     expect(script).toMatch(
-      /try \{[\s\S]*# Step 1: preflight[\s\S]*\} finally \{\s*Write-Output \('INFISICAL_STORE_SYNC_RESULT='/
+      /try \{[\s\S]*\$RunClock = [\s\S]*\} finally \{\s*Write-Output \('INFISICAL_STORE_SYNC_RESULT='/
     );
   });
 
@@ -364,6 +379,7 @@ describe("Windows Server IIS scripts", () => {
       imported: true,
       createdBindings: [0],
       unboundBindings: [],
+      replacedForeign: [],
       deleted: [1, 2],
       stillBound: [],
       undeletable: [],
@@ -647,6 +663,206 @@ describe("Windows Server IIS sync around a run", () => {
     expect(script).toContain("Not everything could be put back the way it was. Check in IIS Manager: ");
     expect(script.indexOf("if ($notRestored.Count -gt 0)")).toBeLessThan(
       script.indexOf("Every binding was put back the way it was.")
+    );
+  });
+});
+
+describe("Windows Server IIS settings updates", () => {
+  const stored = {
+    canRemoveCertificates: false,
+    allowPrivateKeyExport: true,
+    certificateNameSchema: "{{commonName}}",
+    iisBindings: [binding],
+    privateKeyAccess: [{ identity: "CORP\\svc-shop" }]
+  };
+
+  test("an update that sends a few options keeps every other stored option", () => {
+    const sent = UpdateWindowsCertificateStorePkiSyncSchema.parse({
+      syncOptions: { canRemoveCertificates: true, certificateNameSchema: "{{commonName}}" }
+    }).syncOptions as Record<string, unknown>;
+    expect(sent).toEqual({ canRemoveCertificates: true, certificateNameSchema: "{{commonName}}" });
+
+    expect(resolvePkiSyncOptionsUpdate(PkiSync.WindowsCertificateStore, stored, sent)).toEqual({
+      ...stored,
+      canRemoveCertificates: true
+    });
+  });
+
+  test("an option left out is never reset by a default or by what the sync type can do", () => {
+    const sent = UpdateWindowsCertificateStorePkiSyncSchema.parse({
+      syncOptions: { certificateNameSchema: "x-{{commonName}}" }
+    }).syncOptions as Record<string, unknown>;
+    const saved: Record<string, unknown> = {
+      ...getPkiSyncProviderCapabilities(PkiSync.WindowsCertificateStore),
+      ...resolvePkiSyncOptionsUpdate(PkiSync.WindowsCertificateStore, stored, sent)
+    };
+    expect(saved.canRemoveCertificates).toBe(false);
+    expect(saved.allowPrivateKeyExport).toBe(true);
+    expect(saved.iisBindings).toEqual([binding]);
+    expect(saved.privateKeyAccess).toEqual(stored.privateKeyAccess);
+  });
+
+  test("an empty list still clears bindings and key access", () => {
+    expect(
+      resolvePkiSyncOptionsUpdate(PkiSync.WindowsCertificateStore, stored, { iisBindings: [], privateKeyAccess: [] })
+    ).toMatchObject({ iisBindings: [], privateKeyAccess: [] });
+  });
+
+  test("other sync types save what was sent", () => {
+    const sent = { canRemoveCertificates: true };
+    expect(resolvePkiSyncOptionsUpdate(PkiSync.AwsCertificateManager, stored, sent)).toBe(sent);
+  });
+
+  test("an update whose merged bindings can't fit in one script is refused", () => {
+    const longest = Array.from({ length: 40 }, (_, i) => ({
+      ...binding,
+      siteName: `${"s".repeat(250)}${i}`,
+      hostname: `${"h".repeat(60)}.${"h".repeat(60)}.${"h".repeat(60)}.example${i}.com`,
+      sni: true
+    }));
+    expect(() =>
+      resolvePkiSyncOptionsUpdate(PkiSync.WindowsCertificateStore, stored, { iisBindings: longest })
+    ).toThrow("don't fit in one command to the server");
+  });
+});
+
+describe("Windows Server IIS settings that can't fit in one script", () => {
+  const longBinding = (i: number) => ({
+    ...binding,
+    siteName: `${"s".repeat(250)}${i}`,
+    hostname: `${"h".repeat(60)}.${"h".repeat(60)}.${"h".repeat(60)}.example${i}.com`,
+    sni: true
+  });
+
+  test("are refused at save time, on the bindings field", () => {
+    const result = options({ iisBindings: Array.from({ length: 50 }, (_, i) => longBinding(i)) });
+    expect(result.success).toBe(false);
+    const issue = result.error?.issues.find((i) => i.message.includes("don't fit in one command to the server"));
+    expect(issue?.path).toEqual(["iisBindings"]);
+  });
+
+  test("the most bindings with typical names still fit", () => {
+    const typical = Array.from({ length: 50 }, (_, i) => ({
+      ...binding,
+      siteName: `Default Web Site ${i}`,
+      hostname: `shop${i}.example.com`,
+      sni: true
+    }));
+    expect(options({ iisBindings: typical }).success).toBe(true);
+  });
+
+  test("settings that pass the check leave room for a 4096-bit certificate and an intermediate", () => {
+    let count = 1;
+    while (options({ iisBindings: Array.from({ length: count + 1 }, (_, i) => longBinding(i)) }).success) count += 1;
+    const script = buildStoreInstallScript({
+      ...installInput,
+      pfxBase64: "A".repeat(5732),
+      chain: ["A".repeat(1932)],
+      friendlyName: "x".repeat(200),
+      revoke: [],
+      bindings: Array.from({ length: count }, (_, i) => longBinding(i))
+    });
+    expect(script.length).toBeLessThanOrEqual(WINDOWS_RUN_COMMAND_MAX_CHARS);
+  });
+});
+
+describe("Windows Server IIS intermediate certificates", () => {
+  const ALG = { name: "ECDSA", namedCurve: "P-256", hash: "SHA-256" };
+  const keys = () => globalThis.crypto.subtle.generateKey(ALG, true, ["sign", "verify"]) as Promise<CryptoKeyPair>;
+
+  test("sends each intermediate and leaves out the certificate itself and the root", async () => {
+    const [rootKeys, intermediateKeys, leafKeys] = await Promise.all([keys(), keys(), keys()]);
+    const notBefore = new Date();
+    const notAfter = new Date(Date.now() + 86400000);
+    const root = await x509.X509CertificateGenerator.createSelfSigned({
+      serialNumber: "01",
+      name: "CN=Root",
+      notBefore,
+      notAfter,
+      signingAlgorithm: ALG,
+      keys: rootKeys
+    });
+    const intermediate = await x509.X509CertificateGenerator.create({
+      serialNumber: "02",
+      subject: "CN=Intermediate",
+      issuer: root.subject,
+      notBefore,
+      notAfter,
+      signingAlgorithm: ALG,
+      publicKey: intermediateKeys.publicKey,
+      signingKey: rootKeys.privateKey
+    });
+    const leaf = await x509.X509CertificateGenerator.create({
+      serialNumber: "03",
+      subject: "CN=shop.example.com",
+      issuer: intermediate.subject,
+      notBefore,
+      notAfter,
+      signingAlgorithm: ALG,
+      publicKey: leafKeys.publicKey,
+      signingKey: intermediateKeys.privateKey
+    });
+    const thumbprint = (cert: x509.X509Certificate) =>
+      nodeCrypto.createHash("sha1").update(Buffer.from(cert.rawData)).digest("hex").toUpperCase();
+    const chain = [leaf, intermediate, root].map((cert) => cert.toString("pem")).join("\n");
+
+    expect(intermediateCertificates(chain, thumbprint(leaf))).toEqual([
+      Buffer.from(intermediate.rawData).toString("base64")
+    ]);
+    expect(intermediateCertificates(undefined, thumbprint(leaf))).toEqual([]);
+  });
+
+  test("the install script adds them to the Intermediate Certification Authorities store, never removing any", () => {
+    const install = buildStoreInstallScript({ ...installInput, chain: ["AAAA"] });
+    expect(install).toContain('"chain":["AAAA"]');
+    expect(install).toContain("New-Object \"$X509.X509Store\" ('CA', 'LocalMachine')");
+    expect(install).not.toContain("$caStore.Remove(");
+    expect(install).not.toContain("'Root'");
+  });
+});
+
+describe("Windows Server IIS removal while bindings serve the certificate", () => {
+  const assertion = getPkiSyncUnlinkAssertion(PkiSync.WindowsCertificateStore)!;
+  const sync = (syncOptions: Record<string, unknown>) => ({ syncOptions, destinationConfig: {} });
+
+  test("unlinking the only certificate the bindings serve is refused when the sync removes certificates", () => {
+    expect(() =>
+      assertion({
+        pkiSync: sync({ canRemoveCertificates: true, iisBindings: [binding] }),
+        remainingCertificateCount: 0,
+        unlinkedAtDestinationCount: 1
+      })
+    ).toThrow("unlinks the certificate the sync's IIS bindings serve");
+  });
+
+  test("is allowed with a replacement, without bindings, or when the sync doesn't remove certificates", () => {
+    const allowed = [
+      { pkiSync: sync({ canRemoveCertificates: true, iisBindings: [binding] }), remainingCertificateCount: 1 },
+      { pkiSync: sync({ canRemoveCertificates: true, iisBindings: [] }), remainingCertificateCount: 0 },
+      { pkiSync: sync({ canRemoveCertificates: false, iisBindings: [binding] }), remainingCertificateCount: 0 }
+    ];
+    allowed.forEach((args) => expect(() => assertion({ ...args, unlinkedAtDestinationCount: 1 })).not.toThrow());
+  });
+});
+
+describe("Windows Server IIS release of a shared or replaced binding", () => {
+  test("leaves an HTTP.sys entry another IIS binding uses, and puts back a certificate the sync replaced", () => {
+    const remove = buildStoreRemoveScript({
+      retire: [],
+      release: [{ ...binding, hostname: "", created: false, previous: { thumbprint: "F".repeat(40), store: "My" } }],
+      managed: []
+    });
+    expect(remove).toContain('"previous":{"thumbprint":"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF","store":"My"}');
+    expect(remove).toContain("} elseif ($entry -and -not $usedElsewhere[$key]) {");
+    expect(remove).toContain("$usedElsewhere[(Get-SslKey $other)] = $true");
+    expect(remove).toContain("Set-SslCertificate $key $prev.thumbprint $prev.store $entry");
+  });
+
+  test("replaces only a certificate IIS set, never another program's", () => {
+    const install = buildStoreInstallScript(installInput);
+    expect(install).toContain("-and $bound.AppId -ne $IisAppId) {");
+    expect(install).toContain(
+      "$Result.replacedForeign += @{ index = $i; thumbprint = $previous.Thumb; store = $previous.Store }"
     );
   });
 });

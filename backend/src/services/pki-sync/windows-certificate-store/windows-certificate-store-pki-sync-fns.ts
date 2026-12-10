@@ -5,15 +5,16 @@ import { TGatewayPoolServiceFactory } from "@app/ee/services/gateway-pool/gatewa
 import { TGatewayV2ServiceFactory } from "@app/ee/services/gateway-v2/gateway-v2-service";
 import { TKeyStoreFactory } from "@app/keystore/keystore";
 import { crypto } from "@app/lib/crypto/cryptography";
+import { BadRequestError } from "@app/lib/errors";
 import { WinRmRpcEndpoint, WinRmRunCommandResult } from "@app/lib/gateway-v2/winrm-rpc";
 import { logger } from "@app/lib/logger";
 import { executeWinRMGatewayOperation } from "@app/services/app-connection/winrm";
 import { TCertificateSyncDALFactory } from "@app/services/certificate-sync/certificate-sync-dal";
 import { TCertificateDALFactory } from "@app/services/certificate/certificate-dal";
-import { generatePkcs12FromCertificate } from "@app/services/certificate/certificate-fns";
+import { generatePkcs12FromCertificate, splitPemChain } from "@app/services/certificate/certificate-fns";
 
 import { TPkiSyncDALFactory } from "../pki-sync-dal";
-import { PkiSyncStatus } from "../pki-sync-enums";
+import { PkiSync, PkiSyncStatus } from "../pki-sync-enums";
 import { PkiSyncError } from "../pki-sync-errors";
 import {
   buildHealthCheckCommandFailureMessage,
@@ -25,7 +26,13 @@ import {
 import { buildHostCommandContext, commandNeedsCertificateData, HostCommandKind } from "../pki-sync-host-command-fns";
 import { describeHostFailure, resolveGatewayLabel } from "../pki-sync-host-error-fns";
 import { runPostSyncCommand } from "../pki-sync-post-sync-command-fns";
-import { TCertificateMap, THealthCheckTarget, TPkiSyncSyncResult, TPkiSyncWithCredentials } from "../pki-sync-types";
+import {
+  TCertificateMap,
+  THealthCheckTarget,
+  TPkiSyncRemovalOptions,
+  TPkiSyncSyncResult,
+  TPkiSyncWithCredentials
+} from "../pki-sync-types";
 import { executeWinRMHostCommand, testWinRMReachability } from "../pki-sync-winrm-fns";
 import { buildWinRMTarget, TGatewayServices, TWinRMSyncTarget } from "../pki-sync-winrm-target-fns";
 import {
@@ -65,7 +72,7 @@ type TWindowsCertificateStorePkiSyncFactoryDeps = {
     | "primaryNode"
   >;
   certificateDAL: Pick<TCertificateDALFactory, "findActiveCertificatesByIds" | "find" | "primaryNode">;
-  pkiSyncDAL: Pick<TPkiSyncDALFactory, "findById" | "updateById" | "primaryNode">;
+  pkiSyncDAL: Pick<TPkiSyncDALFactory, "find" | "findById" | "updateById" | "primaryNode">;
   gatewayV2Service: Pick<TGatewayV2ServiceFactory, "getPlatformConnectionDetailsByGatewayId" | "getGatewayById">;
   gatewayPoolService?: Pick<TGatewayPoolServiceFactory, "resolveEffectiveGatewayId">;
   keyStore: Pick<TKeyStoreFactory, "getItem" | "setItemWithExpiry">;
@@ -90,6 +97,20 @@ const isRsaKey = (privateKey: string) => {
   }
 };
 
+// The intermediate CA certificates of a certificate's chain, as base64 DER. The certificate itself and any
+// self-signed root are left out: a root on the server would change what the server trusts, and clients bring their own.
+export const intermediateCertificates = (chainPem: string | undefined, leafThumbprint: string) =>
+  (chainPem ? splitPemChain(chainPem) : []).flatMap((pem) => {
+    try {
+      const certificate = new crypto.nativeCrypto.X509Certificate(pem);
+      const thumbprint = certificate.fingerprint.split(":").join("").toUpperCase();
+      const isRoot = certificate.subject === certificate.issuer && certificate.verify(certificate.publicKey);
+      return thumbprint === leafThumbprint || isRoot ? [] : [certificate.raw.toString("base64")];
+    } catch {
+      return [];
+    }
+  });
+
 const THUMBPRINT = new RE2("^[0-9A-F]{40}$");
 
 const refKey = (ref: TStoreCertificateRef) => `${ref.thumbprint.toUpperCase()}|${ref.store.toLowerCase()}`;
@@ -98,6 +119,9 @@ const undeletableMessage = (entry: TStoreCertificateRef, reason: string) =>
   `Windows could not delete certificate ${entry.thumbprint} from the ${entry.store} store, so it was left there${
     reason ? ` (${reason.trim()})` : ""
   }. Delete it in the Certificates console (certlm.msc), then sync again.`;
+
+const bindingLabel = (binding: TWindowsIisBinding) =>
+  `https ${binding.ipAddress}:${binding.port}${binding.hostname ? ` (${binding.hostname})` : ""} on site '${binding.siteName}'`;
 
 // IIS identifies a binding by site and binding information; site and host names are case-insensitive.
 const iisBindingKey = (binding: { siteName: string; ipAddress: string; port: number; hostname?: string }) =>
@@ -217,17 +241,22 @@ export const recordConfiguredBindings = ({
   configured,
   applied,
   createdIndexes,
-  unboundIndexes
+  unboundIndexes,
+  replacedForeign = new Map()
 }: {
   recorded: TStoreManagedBinding[];
   configured: TWindowsIisBinding[];
   applied: boolean;
   createdIndexes: Set<number>;
   unboundIndexes: Set<number>;
+  // The certificate each binding served before this run, when this sync had not installed it, by binding index.
+  replacedForeign?: Map<number, TStoreCertificateRef>;
 }): TStoreManagedBinding[] =>
   configured.flatMap((binding, index) => {
     const previous = recorded.find((entry) => iisBindingKey(entry) === iisBindingKey(binding));
     if (!applied) return previous ? [previous] : [];
+    // The certificate to put back on release: the latest one this sync replaced that it did not install.
+    const replaced = replacedForeign.get(index) ?? (unboundIndexes.has(index) ? undefined : previous?.previous);
     return [
       {
         siteName: binding.siteName,
@@ -237,7 +266,8 @@ export const recordConfiguredBindings = ({
         sni: binding.sni,
         // A binding the run found in IIS with no certificate on it is not one this sync is serving on, whatever the
         // record says: it may be another server's. It is never deleted on release.
-        created: createdIndexes.has(index) || (Boolean(previous?.created) && !unboundIndexes.has(index))
+        created: createdIndexes.has(index) || (Boolean(previous?.created) && !unboundIndexes.has(index)),
+        ...(replaced ? { previous: replaced } : {})
       }
     ];
   });
@@ -262,9 +292,36 @@ const assertScriptFitsRunCommand = (script: string) => {
   if (script.length > WINDOWS_RUN_COMMAND_MAX_CHARS) {
     throw new PkiSyncError({
       shouldRetry: false,
-      message: `This certificate is too large to send through the Gateway (${script.length} of ${WINDOWS_RUN_COMMAND_MAX_CHARS} characters). Reduce the number of IIS bindings or key access accounts.`
+      message: `The script for the server is too long to send through the Gateway (${script.length} of ${WINDOWS_RUN_COMMAND_MAX_CHARS} characters). It holds the certificate, its intermediate CA certificates, the sync's IIS bindings and its key access accounts. Remove bindings or accounts from the sync's settings.`
     });
   }
+};
+
+// Unlinking the certificate a sync's IIS bindings serve, with none to replace it, would have every later run try to
+// delete a certificate the bindings still use, and fail.
+export const assertWindowsCertificateStoreUnlinkKeepsBindingCertificate = ({
+  pkiSync,
+  remainingCertificateCount,
+  unlinkedAtDestinationCount
+}: {
+  pkiSync: { syncOptions: unknown };
+  remainingCertificateCount: number;
+  unlinkedAtDestinationCount: number;
+  removalOptions?: TPkiSyncRemovalOptions;
+}) => {
+  const options = (pkiSync.syncOptions ?? {}) as Partial<TWindowsCertificateStorePkiSyncOptions>;
+  if (
+    !options.canRemoveCertificates ||
+    !options.iisBindings?.length ||
+    unlinkedAtDestinationCount === 0 ||
+    remainingCertificateCount > 0
+  )
+    return;
+
+  throw new BadRequestError({
+    message:
+      "This change unlinks the certificate the sync's IIS bindings serve and leaves none to replace it, so the sync could not remove it from the server while the bindings use it. Take the bindings out of the sync's settings first, or select another certificate for the sync."
+  });
 };
 
 const runStoreScript = async (
@@ -425,6 +482,32 @@ export const windowsCertificateStorePkiSyncFactory = ({
       throw new PkiSyncError({ shouldRetry: false, message: ONE_CERTIFICATE_WITH_BINDINGS_MESSAGE });
     }
 
+    // The sync replaces a certificate it didn't install on its bindings, so two syncs on one HTTP.sys entry would
+    // replace each other's certificate on every run.
+    if (bindings.length > 0) {
+      const host = (config.host ?? "").toLowerCase();
+      const others = (
+        await pkiSyncDAL.find({ destination: PkiSync.WindowsCertificateStore, connectionId: pkiSync.connectionId })
+      ).filter(
+        (other) =>
+          other.id !== pkiSync.id &&
+          ((other.destinationConfig as Partial<TWindowsCertificateStorePkiSyncConfig>)?.host ?? "").toLowerCase() ===
+            host
+      );
+      for (const other of others) {
+        const otherKeys = new Set(
+          ((other.syncOptions as Partial<TWindowsCertificateStorePkiSyncOptions>)?.iisBindings ?? []).map(sslEntryKey)
+        );
+        const shared = bindings.find((binding) => otherKeys.has(sslEntryKey(binding)));
+        if (shared) {
+          throw new PkiSyncError({
+            shouldRetry: false,
+            message: `Binding ${bindingLabel(shared)} uses the same SSL certificate entry as a binding of sync '${other.name}', so the two syncs would keep replacing each other's certificate. Take the binding out of one of them.`
+          });
+        }
+      }
+    }
+
     const target = await buildWinRMTarget(pkiSync, gatewayDeps);
     const gatewayLabel = await resolveGatewayLabel(gatewayV2Service, target.gatewayId);
     const describeFailure = (error: unknown) =>
@@ -446,6 +529,10 @@ export const windowsCertificateStorePkiSyncFactory = ({
     }
 
     const failedUploads: Array<{ name: string; error: string }> = [];
+    // Failures that no later run can get past (no private key, an unsupported key type) don't hold back cleanup,
+    // which would otherwise never run again. The copies such a certificate would replace are kept instead.
+    let retryableFailures = 0;
+    const keepThumbprints = new Set<string>();
     const failedRemovals: Array<{ name: string; error: string }> = [];
     const skippedCertificates: Array<{ name: string; reason: string }> = [];
     const installedCommonNames: Array<string | undefined> = [];
@@ -465,6 +552,14 @@ export const windowsCertificateStorePkiSyncFactory = ({
     const attempted: TStoreInstalledCertificate[] = [];
     const createdBindingIndexes = new Set<number>();
     const unboundBindingIndexes = new Set<number>();
+    const replacedForeign = new Map<number, TStoreCertificateRef>();
+    const keepReplacedCopies = (certificateId: string | undefined) =>
+      replacedThumbprints({
+        certificateId,
+        installed: state.installed,
+        records,
+        holdsOneCertificate: bindings.length > 0
+      }).forEach((thumbprint) => keepThumbprints.add(thumbprint));
 
     for (const [name, data] of entries) {
       if (!data.cert) {
@@ -473,6 +568,7 @@ export const windowsCertificateStorePkiSyncFactory = ({
         continue;
       }
       if (!data.privateKey) {
+        keepReplacedCopies(typeof data.certificateId === "string" ? data.certificateId : undefined);
         failedUploads.push({
           name,
           error:
@@ -482,6 +578,7 @@ export const windowsCertificateStorePkiSyncFactory = ({
         continue;
       }
       if (!isRsaKey(data.privateKey)) {
+        keepReplacedCopies(typeof data.certificateId === "string" ? data.certificateId : undefined);
         failedUploads.push({
           name,
           error: "The Windows Server IIS sync supports RSA certificates only. This certificate uses another key type."
@@ -515,6 +612,7 @@ export const windowsCertificateStorePkiSyncFactory = ({
           accounts,
           revoke,
           bindings,
+          chain: intermediateCertificates(data.fullCertificateChain ?? data.certificateChain, thumbprint),
           managed,
           replaces: replacedThumbprints({
             certificateId,
@@ -536,6 +634,9 @@ export const windowsCertificateStorePkiSyncFactory = ({
         result.grantedKeyAccess.forEach((account) => grantedAccounts.add(account.toLowerCase()));
         result.createdBindings.forEach((index) => createdBindingIndexes.add(index));
         result.unboundBindings.forEach((index) => unboundBindingIndexes.add(index));
+        result.replacedForeign.forEach(({ index, thumbprint: foreign, store: foreignStore }) =>
+          replacedForeign.set(index, { thumbprint: foreign, store: foreignStore })
+        );
         current.push({ thumbprint, store, certificateId });
 
         if (certificateId) {
@@ -565,6 +666,7 @@ export const windowsCertificateStorePkiSyncFactory = ({
             grantedAccounts.add(account.toLowerCase())
           );
         }
+        retryableFailures += 1;
         failedUploads.push({ name, error: describeFailure(err) });
       }
     }
@@ -574,14 +676,16 @@ export const windowsCertificateStorePkiSyncFactory = ({
       configured: bindings,
       applied: uploaded > 0,
       createdIndexes: createdBindingIndexes,
-      unboundIndexes: unboundBindingIndexes
+      unboundIndexes: unboundBindingIndexes,
+      replacedForeign
     });
     const { release, held } = planBindingRelease(state.bindings, bindings);
     let nextInstalled = [...current, ...attempted, ...state.installed];
     let nextBindings = [...configuredBindings, ...held, ...release];
 
-    // Clean up only after every certificate is in place, so nothing is deleted while a binding could still need it.
-    if (failedUploads.length === 0) {
+    // Clean up only after every certificate that can install is in place, so nothing is deleted while a binding could
+    // still need it.
+    if (retryableFailures === 0) {
       const candidateIds = [
         ...new Set(state.installed.map((entry) => entry.certificateId).filter((id): id is string => Boolean(id)))
       ].filter((id) => !mapCertificateIds.has(id));
@@ -599,7 +703,7 @@ export const windowsCertificateStorePkiSyncFactory = ({
               .map((certificate) => certificate.id)
           : []
       );
-      const { retire, keep } = planInstalledCleanup({
+      const planned = planInstalledCleanup({
         installed: state.installed,
         current,
         mapCertificateIds,
@@ -607,6 +711,9 @@ export const windowsCertificateStorePkiSyncFactory = ({
         renewedCertificateIds: renewedIds,
         canRemoveCertificates: options.canRemoveCertificates ?? false
       });
+      const isKept = (entry: TStoreInstalledCertificate) => keepThumbprints.has(entry.thumbprint.toUpperCase());
+      const retire = planned.retire.filter((entry) => !isKept(entry));
+      const keep = [...planned.keep, ...planned.retire.filter(isKept)];
 
       if (retire.length > 0 || release.length > 0) {
         try {
@@ -664,7 +771,7 @@ export const windowsCertificateStorePkiSyncFactory = ({
       }
     } else {
       logger.info(
-        `Windows Server IIS PKI sync [syncId=${pkiSync.id}]: skipped retiring replaced certificates because ${failedUploads.length} certificate(s) failed to install`
+        `Windows Server IIS PKI sync [syncId=${pkiSync.id}]: skipped retiring replaced certificates because ${retryableFailures} certificate(s) failed to install`
       );
     }
 
@@ -757,6 +864,25 @@ export const windowsCertificateStorePkiSyncFactory = ({
     );
     const targetRecords = records.filter((record) => targetIds.has(record.certificateId));
     if (retire.length === 0 && targetRecords.length === 0) return;
+
+    // Checked before anything changes: the sync's bindings would keep serving the certificate, so the delete would
+    // fail, and an unlinked certificate the bindings still use leaves every later run failing to clean it up.
+    const bindings = ((pkiSync.syncOptions ?? {}) as Partial<TWindowsCertificateStorePkiSyncOptions>).iisBindings ?? [];
+    const keepsAnotherCertificate = records.some((record) => !targetIds.has(record.certificateId));
+    const servesTarget =
+      targetRecords.length > 0 ||
+      state.installed.some(
+        (entry) => !entry.removalRequested && entry.certificateId && targetIds.has(entry.certificateId)
+      );
+    if (bindings.length > 0 && !keepsAnotherCertificate && servesTarget) {
+      const labels = bindings.slice(0, 3).map(bindingLabel).join(", ");
+      throw new PkiSyncError({
+        shouldRetry: false,
+        message: `The sync's IIS bindings serve this certificate (${labels}${
+          bindings.length > 3 ? ` and ${bindings.length - 3} more` : ""
+        }), so nothing was removed. Take the bindings out of the sync's settings and sync, which takes the certificate off them, then remove the certificate.`
+      });
+    }
 
     // The copies are recorded for deletion and the rows unlinked before the host is reached, so a removal that fails
     // part way, or can't reach the host at all, still leaves the next sync to finish it.

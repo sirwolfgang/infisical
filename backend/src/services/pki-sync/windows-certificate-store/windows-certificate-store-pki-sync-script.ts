@@ -1,5 +1,5 @@
 import { toPowerShellLiteral } from "../pki-sync-host-command-fns";
-import { IIS_APP_ID } from "./windows-certificate-store-pki-sync-constants";
+import { IIS_APP_ID, WINDOWS_STORE_SWITCH_DEADLINE_SECONDS } from "./windows-certificate-store-pki-sync-constants";
 import { TStoreManagedBinding, TWindowsIisBinding } from "./windows-certificate-store-pki-sync-types";
 
 export const STORE_SYNC_RESULT_MARKER = "INFISICAL_STORE_SYNC_RESULT=";
@@ -20,6 +20,9 @@ export type TStoreInstallInput = {
   // Accounts an earlier sync gave key access that are no longer listed.
   revoke: string[];
   bindings: TWindowsIisBinding[];
+  // The certificate's intermediate CA certificates, base64 DER, for the server's Intermediate Certification
+  // Authorities store, so the server sends them with the certificate.
+  chain: string[];
   // Thumbprints this sync has installed. A binding holding one of these is the sync's to swap.
   managed: string[];
   // Thumbprints this certificate replaces. Every other IIS binding that serves one of them moves to it too.
@@ -34,14 +37,17 @@ export type TStoreRemoveInput = {
   managed: string[];
 };
 
-// Each list holds indexes into an input list: bindings (createdBindings, unboundBindings), retire (deleted, stillBound, undeletable)
-// and release (released).
+// Each list holds indexes into an input list: bindings (createdBindings, unboundBindings, replacedForeign), retire
+// (deleted, stillBound, undeletable) and release (released).
 export type TStoreSyncResult = {
   thumbprint?: string;
   imported?: boolean;
   createdBindings: number[];
   // Bindings that already existed in IIS with no certificate on them.
   unboundBindings: number[];
+  // Bindings that served a certificate this sync did not install, which this run replaced. The sync puts that
+  // certificate back when the binding leaves its settings.
+  replacedForeign: { index: number; thumbprint: string; store: string }[];
   deleted: number[];
   stillBound: number[];
   undeletable: { index: number; reason: string }[];
@@ -53,7 +59,7 @@ export type TStoreSyncResult = {
 const PRELUDE = String.raw`
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$Result = @{ thumbprint = $In.thumbprint; imported = $false; createdBindings = @(); unboundBindings = @(); deleted = @(); stillBound = @(); undeletable = @(); released = @(); grantedKeyAccess = @() }
+$Result = @{ thumbprint = $In.thumbprint; imported = $false; createdBindings = @(); unboundBindings = @(); replacedForeign = @(); deleted = @(); stillBound = @(); undeletable = @(); released = @(); grantedKeyAccess = @() }
 $IisAppId = '${IIS_APP_ID}'
 
 function Invoke-Netsh([string[]]$NetshArgs) {
@@ -164,11 +170,27 @@ Write-Output ('${STORE_SYNC_RESULT_MARKER}' + (ConvertTo-Json -InputObject $Resu
 
 // Step 6, run once after every certificate is in place. Bindings taken out of the sync lose the certificate the
 // sync put on them first, so what they held can be deleted in the same run. Only an entry still holding a
-// certificate this sync installed is touched. A certificate HTTP.sys still serves from that store is kept, and the
-// sync tries again on its next run.
+// certificate this sync installed is touched. It gets back the certificate the sync replaced on it, if that is still
+// in its store. Otherwise an entry another IIS binding still uses (bindings without SNI on one address and port share
+// it) is left as it is, so that binding keeps serving, and any other entry is cleared. A certificate HTTP.sys still
+// serves from that store is kept, and the sync tries again on its next run.
 const REMOVE_STEPS = String.raw`
 $Managed = @($In.managed | Where-Object { $_ })
 $release = @($In.release)
+$usedElsewhere = @{}
+if (@($release | Where-Object { $_ }).Count -gt 0) {
+  Import-Module WebAdministration
+  $releasing = @($release | Where-Object { $_ } | ForEach-Object { $_.siteName + '|' + (Get-BindingInfo $_) })
+  foreach ($site in @(Get-Website)) {
+    foreach ($x in @($site.bindings.Collection)) {
+      if ($x.protocol -ne 'https' -or ($releasing -contains ($site.name + '|' + $x.bindingInformation))) { continue }
+      $m = [regex]::Match($x.bindingInformation, '^(.*):(\d+):(.*)$')
+      if (-not $m.Success) { continue }
+      $other = @{ ipAddress = $m.Groups[1].Value; port = $m.Groups[2].Value; hostname = $m.Groups[3].Value; sni = [bool](([int]$x.sslFlags) -band 1) }
+      $usedElsewhere[(Get-SslKey $other)] = $true
+    }
+  }
+}
 # Read before anything is released: bindings without SNI on one address and port share an HTTP.sys entry, so
 # releasing the first would make the rest look as if they never held the sync's certificate.
 $heldManaged = @{}
@@ -182,7 +204,12 @@ for ($i = 0; $i -lt $release.Count; $i++) {
   if (-not $b) { continue }
   $key = Get-SslKey $b
   if ($heldManaged[$key]) {
-    if (Get-SslEntry $key) {
+    $entry = Get-SslEntry $key
+    $prev = $b.previous
+    if ($prev -and (Test-Path -LiteralPath ('Cert:\LocalMachine\' + $prev.store + '\' + $prev.thumbprint))) {
+      $r = Set-SslCertificate $key $prev.thumbprint $prev.store $entry
+      if ($r.Code -ne 0) { throw ('HTTP.sys did not take back certificate ' + $prev.thumbprint + ' for binding ' + (Get-Label $b) + ': ' + $r.Out) }
+    } elseif ($entry -and -not $usedElsewhere[$key]) {
       $r = Invoke-Netsh @('http', 'delete', 'sslcert', $key)
       if ($r.Code -ne 0) { throw ('HTTP.sys did not remove the certificate from binding ' + (Get-Label $b) + ': ' + $r.Out) }
     }
@@ -221,6 +248,9 @@ for ($i = 0; $i -lt $retire.Count; $i++) {
 // swapping or verifying puts each binding back the way it was, so the old certificate keeps serving, and names any
 // binding that could not be put back.
 const INSTALL_STEPS = String.raw`
+$RunClock = [Diagnostics.Stopwatch]::StartNew()
+$Deadline = ${WINDOWS_STORE_SWITCH_DEADLINE_SECONDS}
+$OutOfTime = 'The server took longer than ' + $Deadline + ' seconds to put the certificate on the IIS bindings, so the sync stopped.'
 $Thumb = $In.thumbprint
 $StoreName = $In.store
 $Bindings = @($In.bindings | Where-Object { $_ })
@@ -269,9 +299,11 @@ if ($Bindings.Count -gt 0) {
       if (([int]$wb.sslFlags) -band 1) { $inIis = 'on' }
       throw ('Binding ' + $label + ' has SNI ' + $inIis + ' in IIS, which differs from this sync''s settings. Change one so they match, then sync again.')
     }
+    # A certificate the sync didn't install is replaced only when IIS set it. Another program's entry on the port,
+    # such as the WinRM listener's, is never taken.
     $bound = Get-SslEntry (Get-SslKey $b)
-    if ($bound -and $bound.Thumb -ne $Thumb -and -not ($Managed -contains $bound.Thumb)) {
-      throw ('Binding ' + $label + ' is bound to a certificate this sync does not manage (' + $bound.Thumb + '). Remove it from the binding in IIS Manager, or choose another binding.')
+    if ($bound -and $bound.Thumb -ne $Thumb -and -not ($Managed -contains $bound.Thumb) -and $bound.AppId -ne $IisAppId) {
+      throw ('Binding ' + $label + ' uses certificate ' + $bound.Thumb + ', which another program set (application ID ' + $bound.AppId + '), not IIS. The sync replaces only certificates IIS set. Choose another binding.')
     }
   }
 }
@@ -298,6 +330,22 @@ try {
     $Result.imported = $true
   } elseif ($found[0].FriendlyName -ne $In.friendlyName) { $found[0].FriendlyName = $In.friendlyName }
 } finally { $store.Close() }
+
+# The intermediate CA certificates go in the Intermediate Certification Authorities store, from which Windows sends
+# them with the certificate. They are never deleted: other certificates on the server may need them.
+$chain = @($In.chain | Where-Object { $_ })
+if ($chain.Count -gt 0) {
+  $caStore = New-Object "$X509.X509Store" ('CA', 'LocalMachine')
+  $caStore.Open('ReadWrite')
+  try {
+    foreach ($c in $chain) {
+      $ca = New-Object "$X509.X509Certificate2" (, [Convert]::FromBase64String($c))
+      if ($caStore.Certificates.Find('FindByThumbprint', $ca.Thumbprint, $false).Count -eq 0) {
+        try { $caStore.Add($ca) } catch { throw ('Intermediate CA certificate ' + $ca.Thumbprint + ' could not be added to the Intermediate Certification Authorities store: ' + $_.Exception.Message) }
+      }
+    }
+  } finally { $caStore.Close() }
+}
 
 # Step 3: give each listed account Read on the key file, and take it back from accounts an earlier sync listed. A
 # renewal has a new key file, so this runs every sync.
@@ -364,8 +412,12 @@ try {
     $sslKey = Get-SslKey $b
     $previous = Get-SslEntry $sslKey
     if (-not $created -and -not $hadCertificate[$sslKey]) { $Result.unboundBindings += $i }
+    if ($previous -and $previous.Thumb -ne $Thumb -and -not ($Managed -contains $previous.Thumb)) {
+      $Result.replacedForeign += @{ index = $i; thumbprint = $previous.Thumb; store = $previous.Store }
+    }
     [void]$swapped.Add(@{ Binding = $b; Key = $sslKey; Previous = $previous; Created = $created })
     if ($previous -and $previous.Thumb -eq $Thumb -and $previous.Store -eq $StoreName) { continue }
+    if ($RunClock.Elapsed.TotalSeconds -ge $Deadline) { throw $OutOfTime }
     $r = Set-SslCertificate $sslKey $Thumb $StoreName $previous
     if ($r.Code -ne 0) { throw ('HTTP.sys did not accept the certificate for binding ' + $label + ': ' + $r.Out) }
   }
@@ -379,17 +431,18 @@ try {
   foreach ($e in $sslEntries) {
     if (-not $e.Key -or $e.AppId -ne $IisAppId -or ($configuredKeys -contains $e.Key) -or -not ($Replaces -contains $e.Thumb)) { continue }
     if ($e.Thumb -eq $Thumb -and $e.Store -eq $StoreName) { continue }
+    if ($RunClock.Elapsed.TotalSeconds -ge $Deadline) { throw $OutOfTime }
     [void]$swapped.Add(@{ Binding = $null; Key = $e.Key; Previous = $e; Created = $false })
     $name = $e.Key -replace '^(ipport|hostnameport)=', ''
     $r = Set-SslCertificate $e.Key $Thumb $StoreName $e
     if ($r.Code -ne 0 -or -not $r.After -or $r.After.Thumb -ne $Thumb) { throw ('HTTP.sys did not accept the certificate for binding ' + $name + ': ' + $r.Out) }
   }
-  # Every wait here is bounded and the whole check gets 60 seconds, so the rollback below starts
-  # before the Gateway's 90-second limit stops the script.
-  $verifyClock = [Diagnostics.Stopwatch]::StartNew()
+  # No new check starts after the deadline, counted from the start of the script, and each check is bounded, so the
+  # rollback below starts in time to finish before the Gateway stops the script.
   foreach ($b in $Bindings) {
     $served = $null
-    for ($i = 0; $i -lt 6 -and $served -ne $Thumb -and $verifyClock.Elapsed.TotalSeconds -lt 60; $i++) {
+    for ($i = 0; $i -lt 6 -and $served -ne $Thumb; $i++) {
+      if ($RunClock.Elapsed.TotalSeconds -ge $Deadline) { throw $OutOfTime }
       if ($i -gt 0) { Start-Sleep -Milliseconds 500 }
       try { $served = Get-ServedThumbprint $b } catch { $served = $null }
     }
@@ -443,6 +496,23 @@ catch { throw ('The server could not save the certificate file''s password: ' + 
 $Result = @{}
 `;
 
+// Comment lines and indentation are dropped before a script is sent, because the Gateway limits a command's length
+// (WINDOWS_RUN_COMMAND_MAX_CHARS) and every character left for the certificate and settings counts. None of these
+// scripts has a here-string, the one PowerShell construct where a line's leading whitespace matters.
+const compact = (script: string) =>
+  script
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"))
+    .join("\n");
+
+const PRELUDE_SENT = compact(PRELUDE);
+const REPORT_SENT = compact(REPORT);
+const REMOVE_STEPS_SENT = compact(REMOVE_STEPS);
+const INSTALL_STEPS_SENT = compact(INSTALL_STEPS);
+const SECRET_PATH_SENT = compact(SECRET_PATH);
+const STAGE_SECRET_STEPS_SENT = compact(STAGE_SECRET_STEPS);
+
 const asInput = (value: unknown) => `$In = ConvertFrom-Json ${toPowerShellLiteral(JSON.stringify(value))}`;
 
 export const buildStoreInstallScript = (input: TStoreInstallInput): string =>
@@ -463,16 +533,17 @@ export const buildStoreInstallScript = (input: TStoreInstallInput): string =>
         hostname: binding.hostname ?? "",
         sni: binding.sni
       })),
+      chain: input.chain,
       managed: input.managed,
       replaces: input.replaces
     }),
-    SECRET_PATH,
-    PRELUDE,
+    SECRET_PATH_SENT,
+    PRELUDE_SENT,
     // The result is written even when a step fails, so a key access grant made before the failure is still recorded.
     "try {",
-    INSTALL_STEPS,
+    INSTALL_STEPS_SENT,
     "} finally {",
-    REPORT,
+    REPORT_SENT,
     "}"
   ].join("\n");
 
@@ -481,7 +552,7 @@ export const buildStoreInstallScript = (input: TStoreInstallInput): string =>
 // script: this command, which names none of them, leaves it in a file in the connection account's profile (see
 // SECRET_PATH), and the install script reads and deletes it. Keep certificate code out of this script.
 export const buildStoreSecretScript = (input: { secretFile: string; secret: string }): string =>
-  [asInput(input), SECRET_PATH, STAGE_SECRET_STEPS, REPORT].join("\n");
+  [asInput(input), SECRET_PATH_SENT, STAGE_SECRET_STEPS_SENT, REPORT_SENT].join("\n");
 
 export const buildStoreRemoveScript = (input: TStoreRemoveInput): string =>
   [
@@ -494,13 +565,14 @@ export const buildStoreRemoveScript = (input: TStoreRemoveInput): string =>
         port: binding.port,
         hostname: binding.hostname ?? "",
         sni: binding.sni,
-        created: binding.created
+        created: binding.created,
+        previous: binding.previous ?? null
       })),
       managed: input.managed
     }),
-    PRELUDE,
-    REMOVE_STEPS,
-    REPORT
+    PRELUDE_SENT,
+    REMOVE_STEPS_SENT,
+    REPORT_SENT
   ].join("\n");
 
 export const parseStoreSyncResult = (stdout: string): TStoreSyncResult | undefined => {
@@ -521,6 +593,9 @@ export const parseStoreSyncResult = (stdout: string): TStoreSyncResult | undefin
       imported: Boolean(parsed.imported),
       createdBindings: asIndexes(parsed.createdBindings),
       unboundBindings: asIndexes(parsed.unboundBindings),
+      replacedForeign: (Array.isArray(parsed.replacedForeign) ? parsed.replacedForeign : [parsed.replacedForeign])
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+        .map((item) => ({ index: Number(item.index), thumbprint: String(item.thumbprint), store: String(item.store) })),
       deleted: asIndexes(parsed.deleted),
       stillBound: asIndexes(parsed.stillBound),
       undeletable: (Array.isArray(parsed.undeletable) ? parsed.undeletable : [parsed.undeletable])
