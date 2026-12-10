@@ -244,7 +244,7 @@ export const WINDOWS_CERTIFICATE_STORE_SYNC_OPTIONS_HELP =
 export const IIS_BINDINGS_STEP_HELP = {
   subtitle: "Choose the IIS bindings that should serve this certificate.",
   rightDescription:
-    "On each renewal, Infisical switches every binding listed here, and any other IIS binding that used the old certificate, to the new one, then checks each listed binding serves it. If one doesn't, the bindings go back to how they were. The old certificate is deleted once nothing uses it.\n\nA sync with bindings holds one certificate. Leave this empty if IIS doesn't use the certificate, for example for Remote Desktop or SQL Server."
+    "On each renewal, Infisical switches every binding listed here, and any other IIS binding that used the old certificate, to the new one, then checks each listed binding serves it. If one doesn't, the bindings go back to how they were. The old certificate is deleted once no HTTPS binding uses it.\n\nA sync with bindings holds one certificate. Leave this empty if IIS doesn't use the certificate, for example for Remote Desktop or SQL Server."
 };
 
 export const isPaloAltoNetworksPkiSync = (destination?: PkiSync) =>

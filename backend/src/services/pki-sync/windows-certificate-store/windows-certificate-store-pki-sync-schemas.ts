@@ -255,7 +255,7 @@ export const WindowsCertificateStorePkiSyncListItemSchema = z.object({
 
 export const WindowsCertificateStorePkiSyncHealthCheckTestSchema = BaseHealthCheckTestSchema.extend({
   destinationConfig: WindowsCertificateStorePkiSyncConfigSchema,
-  syncOptions: WindowsCertificateStorePkiSyncOptionsFieldsSchema.partial()
+  syncOptions: UpdateWindowsCertificateStorePkiSyncOptionsSchema
 });
 
 // What the sync has put on the server, kept on the sync (pki_syncs.destinationState) rather than on certificate
@@ -280,7 +280,10 @@ export const WindowsCertificateStoreDestinationStateSchema = z.object({
       sni: z.boolean(),
       created: z.boolean().default(false),
       // The certificate IIS served on the binding before the sync replaced it, put back when the binding is released.
-      previous: z.object({ thumbprint: z.string(), store: z.string() }).nullish()
+      previous: z.object({ thumbprint: z.string(), store: z.string() }).nullish(),
+      // The binding's HTTP.sys entry held no certificate before the sync, so releasing the binding clears it. A binding
+      // with neither this nor previous has an unknown past, and releasing it leaves its entry as it is.
+      emptyBefore: z.boolean().optional()
     })
     .array()
     .default([]),

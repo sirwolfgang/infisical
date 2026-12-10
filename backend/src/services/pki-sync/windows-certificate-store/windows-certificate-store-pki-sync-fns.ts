@@ -242,6 +242,7 @@ export const recordConfiguredBindings = ({
   applied,
   createdIndexes,
   unboundIndexes,
+  emptyIndexes = new Set(),
   replacedForeign = new Map()
 }: {
   recorded: TStoreManagedBinding[];
@@ -249,6 +250,8 @@ export const recordConfiguredBindings = ({
   applied: boolean;
   createdIndexes: Set<number>;
   unboundIndexes: Set<number>;
+  // Bindings whose HTTP.sys entry held no certificate before this run.
+  emptyIndexes?: Set<number>;
   // The certificate each binding served before this run, when this sync had not installed it, by binding index.
   replacedForeign?: Map<number, TStoreCertificateRef>;
 }): TStoreManagedBinding[] =>
@@ -256,7 +259,10 @@ export const recordConfiguredBindings = ({
     const previous = recorded.find((entry) => iisBindingKey(entry) === iisBindingKey(binding));
     if (!applied) return previous ? [previous] : [];
     // The certificate to put back on release: the latest one this sync replaced that it did not install.
-    const replaced = replacedForeign.get(index) ?? (unboundIndexes.has(index) ? undefined : previous?.previous);
+    const foreign = replacedForeign.get(index);
+    const empty = emptyIndexes.has(index) || unboundIndexes.has(index);
+    const replaced = foreign ?? (empty ? undefined : previous?.previous);
+    const emptyBefore = !foreign && (empty || Boolean(previous?.emptyBefore));
     return [
       {
         siteName: binding.siteName,
@@ -267,7 +273,8 @@ export const recordConfiguredBindings = ({
         // A binding the run found in IIS with no certificate on it is not one this sync is serving on, whatever the
         // record says: it may be another server's. It is never deleted on release.
         created: createdIndexes.has(index) || (Boolean(previous?.created) && !unboundIndexes.has(index)),
-        ...(replaced ? { previous: replaced } : {})
+        ...(replaced ? { previous: replaced } : {}),
+        ...(emptyBefore ? { emptyBefore: true } : {})
       }
     ];
   });
@@ -552,6 +559,7 @@ export const windowsCertificateStorePkiSyncFactory = ({
     const attempted: TStoreInstalledCertificate[] = [];
     const createdBindingIndexes = new Set<number>();
     const unboundBindingIndexes = new Set<number>();
+    const emptyBindingIndexes = new Set<number>();
     const replacedForeign = new Map<number, TStoreCertificateRef>();
     const keepReplacedCopies = (certificateId: string | undefined) =>
       replacedThumbprints({
@@ -634,6 +642,7 @@ export const windowsCertificateStorePkiSyncFactory = ({
         result.grantedKeyAccess.forEach((account) => grantedAccounts.add(account.toLowerCase()));
         result.createdBindings.forEach((index) => createdBindingIndexes.add(index));
         result.unboundBindings.forEach((index) => unboundBindingIndexes.add(index));
+        result.emptyBindings.forEach((index) => emptyBindingIndexes.add(index));
         result.replacedForeign.forEach(({ index, thumbprint: foreign, store: foreignStore }) =>
           replacedForeign.set(index, { thumbprint: foreign, store: foreignStore })
         );
@@ -677,6 +686,7 @@ export const windowsCertificateStorePkiSyncFactory = ({
       applied: uploaded > 0,
       createdIndexes: createdBindingIndexes,
       unboundIndexes: unboundBindingIndexes,
+      emptyIndexes: emptyBindingIndexes,
       replacedForeign
     });
     const { release, held } = planBindingRelease(state.bindings, bindings);
@@ -869,11 +879,9 @@ export const windowsCertificateStorePkiSyncFactory = ({
     // fail, and an unlinked certificate the bindings still use leaves every later run failing to clean it up.
     const bindings = ((pkiSync.syncOptions ?? {}) as Partial<TWindowsCertificateStorePkiSyncOptions>).iisBindings ?? [];
     const keepsAnotherCertificate = records.some((record) => !targetIds.has(record.certificateId));
-    const servesTarget =
-      targetRecords.length > 0 ||
-      state.installed.some(
-        (entry) => !entry.removalRequested && entry.certificateId && targetIds.has(entry.certificateId)
-      );
+    const servesTarget = state.installed.some(
+      (entry) => !entry.removalRequested && entry.certificateId && targetIds.has(entry.certificateId)
+    );
     if (bindings.length > 0 && !keepsAnotherCertificate && servesTarget) {
       const labels = bindings.slice(0, 3).map(bindingLabel).join(", ");
       throw new PkiSyncError({

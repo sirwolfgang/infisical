@@ -197,11 +197,13 @@ describe("Windows Server IIS scripts", () => {
 
   test("the install script reads which bindings hold a certificate before it switches any", () => {
     const script = buildStoreInstallScript(installInput);
-    const read = script.indexOf("$hadCertificate[$k] = [bool](Get-SslEntry $k)");
+    const read = script.indexOf("$before[$k] = Get-SslEntry $k");
     const firstSwitch = script.indexOf("for ($i = 0; $i -lt $Bindings.Count; $i++)", read);
     expect(read).toBeGreaterThan(-1);
     expect(firstSwitch).toBeGreaterThan(read);
-    expect(script).toContain("if (-not $created -and -not $hadCertificate[$sslKey]) { $Result.unboundBindings += $i }");
+    expect(script).toContain("$was = $before[$sslKey]");
+    expect(script).toContain("$Result.emptyBindings += $i");
+    expect(script).toContain("if (-not $created) { $Result.unboundBindings += $i }");
   });
 
   test("the removal script reads which bindings hold the sync's certificate before it releases any", () => {
@@ -379,6 +381,7 @@ describe("Windows Server IIS scripts", () => {
       imported: true,
       createdBindings: [0],
       unboundBindings: [],
+      emptyBindings: [],
       replacedForeign: [],
       deleted: [1, 2],
       stillBound: [],
@@ -551,6 +554,54 @@ describe("Windows Server IIS destination record", () => {
       { ...configured[0], created: true },
       { ...configured[1], created: true }
     ]);
+  });
+
+  test("remembers what each binding's entry held before the sync, and keeps it across later runs", () => {
+    const configured = [
+      { siteName: "shop", ipAddress: "*", port: 443, hostname: "", sni: false },
+      { siteName: "blog", ipAddress: "*", port: 443, hostname: "", sni: false },
+      { siteName: "shop", ipAddress: "*", port: 8443, hostname: "shop.example.com", sni: true }
+    ];
+    const iis = { thumbprint: "F".repeat(40), store: "My" };
+    const first = recordConfiguredBindings({
+      recorded: [],
+      configured,
+      applied: true,
+      createdIndexes: new Set([2]),
+      unboundIndexes: new Set(),
+      emptyIndexes: new Set([2]),
+      replacedForeign: new Map([
+        [0, iis],
+        [1, iis]
+      ])
+    });
+    expect(first).toEqual([
+      { ...configured[0], created: false, previous: iis },
+      { ...configured[1], created: false, previous: iis },
+      { ...configured[2], created: true, emptyBefore: true }
+    ]);
+    expect(
+      recordConfiguredBindings({
+        recorded: first,
+        configured,
+        applied: true,
+        createdIndexes: new Set(),
+        unboundIndexes: new Set()
+      })
+    ).toEqual(first);
+  });
+
+  test("a binding whose first run never reported back has no known past", () => {
+    const configured = [{ siteName: "blog", ipAddress: "*", port: 443, hostname: "", sni: false }];
+    expect(
+      recordConfiguredBindings({
+        recorded: [],
+        configured,
+        applied: true,
+        createdIndexes: new Set(),
+        unboundIndexes: new Set()
+      })
+    ).toEqual([{ ...configured[0], created: false }]);
   });
 });
 
@@ -853,16 +904,18 @@ describe("Windows Server IIS release of a shared or replaced binding", () => {
       managed: []
     });
     expect(remove).toContain('"previous":{"thumbprint":"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF","store":"My"}');
-    expect(remove).toContain("} elseif ($entry -and -not $usedElsewhere[$key]) {");
+    expect(remove).toContain("} elseif ($entry -and -not $usedElsewhere[$key] -and ($prev -or $emptyOf[$key])) {");
+    expect(remove).toContain("if (-not $releasedKeys.ContainsKey($key)) {");
     expect(remove).toContain("$usedElsewhere[(Get-SslKey $other)] = $true");
     expect(remove).toContain("Set-SslCertificate $key $prev.thumbprint $prev.store $entry");
   });
 
   test("replaces only a certificate IIS set, never another program's", () => {
     const install = buildStoreInstallScript(installInput);
-    expect(install).toContain("-and $bound.AppId -ne $IisAppId) {");
+    expect(install).toContain("if ($bound -and $bound.Thumb -ne $Thumb -and $bound.AppId -ne $IisAppId) {");
+    expect(install).not.toContain("-not ($Managed -contains $bound.Thumb) -and $bound.AppId");
     expect(install).toContain(
-      "$Result.replacedForeign += @{ index = $i; thumbprint = $previous.Thumb; store = $previous.Store }"
+      "$Result.replacedForeign += @{ index = $i; thumbprint = $was.Thumb; store = $was.Store }"
     );
   });
 });

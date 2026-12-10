@@ -37,14 +37,16 @@ export type TStoreRemoveInput = {
   managed: string[];
 };
 
-// Each list holds indexes into an input list: bindings (createdBindings, unboundBindings, replacedForeign), retire
-// (deleted, stillBound, undeletable) and release (released).
+// Each list holds indexes into an input list: bindings (createdBindings, unboundBindings, emptyBindings,
+// replacedForeign), retire (deleted, stillBound, undeletable) and release (released).
 export type TStoreSyncResult = {
   thumbprint?: string;
   imported?: boolean;
   createdBindings: number[];
   // Bindings that already existed in IIS with no certificate on them.
   unboundBindings: number[];
+  // Bindings whose HTTP.sys entry held no certificate before this run. Releasing one clears its entry.
+  emptyBindings: number[];
   // Bindings that served a certificate this sync did not install, which this run replaced. The sync puts that
   // certificate back when the binding leaves its settings.
   replacedForeign: { index: number; thumbprint: string; store: string }[];
@@ -59,7 +61,7 @@ export type TStoreSyncResult = {
 const PRELUDE = String.raw`
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$Result = @{ thumbprint = $In.thumbprint; imported = $false; createdBindings = @(); unboundBindings = @(); replacedForeign = @(); deleted = @(); stillBound = @(); undeletable = @(); released = @(); grantedKeyAccess = @() }
+$Result = @{ thumbprint = $In.thumbprint; imported = $false; createdBindings = @(); unboundBindings = @(); emptyBindings = @(); replacedForeign = @(); deleted = @(); stillBound = @(); undeletable = @(); released = @(); grantedKeyAccess = @() }
 $IisAppId = '${IIS_APP_ID}'
 
 function Invoke-Netsh([string[]]$NetshArgs) {
@@ -199,19 +201,34 @@ foreach ($b in $release) {
   $k = Get-SslKey $b
   if (-not $heldManaged.ContainsKey($k)) { $e = Get-SslEntry $k; $heldManaged[$k] = [bool]($e -and ($Managed -contains $e.Thumb)) }
 }
+# Bindings without SNI on one address and port share an entry, so each entry is released once, from what any of its
+# released bindings knows it held before the sync: the certificate to put back, or nothing. When none of them knows,
+# because the run that first switched the entry never reported back, the entry is left as it is.
+$previousOf = @{}
+$emptyOf = @{}
+foreach ($b in $release) {
+  if (-not $b) { continue }
+  $k = Get-SslKey $b
+  if ($b.previous -and -not $previousOf.ContainsKey($k)) { $previousOf[$k] = $b.previous }
+  if ($b.emptyBefore) { $emptyOf[$k] = $true }
+}
+$releasedKeys = @{}
 for ($i = 0; $i -lt $release.Count; $i++) {
   $b = $release[$i]
   if (-not $b) { continue }
   $key = Get-SslKey $b
   if ($heldManaged[$key]) {
-    $entry = Get-SslEntry $key
-    $prev = $b.previous
-    if ($prev -and (Test-Path -LiteralPath ('Cert:\LocalMachine\' + $prev.store + '\' + $prev.thumbprint))) {
-      $r = Set-SslCertificate $key $prev.thumbprint $prev.store $entry
-      if ($r.Code -ne 0) { throw ('HTTP.sys did not take back certificate ' + $prev.thumbprint + ' for binding ' + (Get-Label $b) + ': ' + $r.Out) }
-    } elseif ($entry -and -not $usedElsewhere[$key]) {
-      $r = Invoke-Netsh @('http', 'delete', 'sslcert', $key)
-      if ($r.Code -ne 0) { throw ('HTTP.sys did not remove the certificate from binding ' + (Get-Label $b) + ': ' + $r.Out) }
+    if (-not $releasedKeys.ContainsKey($key)) {
+      $releasedKeys[$key] = $true
+      $entry = Get-SslEntry $key
+      $prev = $previousOf[$key]
+      if ($prev -and (Test-Path -LiteralPath ('Cert:\LocalMachine\' + $prev.store + '\' + $prev.thumbprint))) {
+        $r = Set-SslCertificate $key $prev.thumbprint $prev.store $entry
+        if ($r.Code -ne 0) { throw ('HTTP.sys did not take back certificate ' + $prev.thumbprint + ' for binding ' + (Get-Label $b) + ': ' + $r.Out) }
+      } elseif ($entry -and -not $usedElsewhere[$key] -and ($prev -or $emptyOf[$key])) {
+        $r = Invoke-Netsh @('http', 'delete', 'sslcert', $key)
+        if ($r.Code -ne 0) { throw ('HTTP.sys did not remove the certificate from binding ' + (Get-Label $b) + ': ' + $r.Out) }
+      }
     }
     if ($b.created) {
       Import-Module WebAdministration
@@ -250,7 +267,7 @@ for ($i = 0; $i -lt $retire.Count; $i++) {
 const INSTALL_STEPS = String.raw`
 $RunClock = [Diagnostics.Stopwatch]::StartNew()
 $Deadline = ${WINDOWS_STORE_SWITCH_DEADLINE_SECONDS}
-$OutOfTime = 'The server took longer than ' + $Deadline + ' seconds to put the certificate on the IIS bindings, so the sync stopped.'
+$OutOfTime = 'The server took longer than ' + $Deadline + ' seconds to install the certificate and switch the IIS bindings, so the sync stopped.'
 $Thumb = $In.thumbprint
 $StoreName = $In.store
 $Bindings = @($In.bindings | Where-Object { $_ })
@@ -302,7 +319,7 @@ if ($Bindings.Count -gt 0) {
     # A certificate the sync didn't install is replaced only when IIS set it. Another program's entry on the port,
     # such as the WinRM listener's, is never taken.
     $bound = Get-SslEntry (Get-SslKey $b)
-    if ($bound -and $bound.Thumb -ne $Thumb -and -not ($Managed -contains $bound.Thumb) -and $bound.AppId -ne $IisAppId) {
+    if ($bound -and $bound.Thumb -ne $Thumb -and $bound.AppId -ne $IisAppId) {
       throw ('Binding ' + $label + ' uses certificate ' + $bound.Thumb + ', which another program set (application ID ' + $bound.AppId + '), not IIS. The sync replaces only certificates IIS set. Choose another binding.')
     }
   }
@@ -394,9 +411,10 @@ if ($accounts.Count -gt 0 -or $revoke.Count -gt 0) {
 # Steps 4 and 5: point each binding at the new certificate in HTTP.sys, then confirm it serves it.
 $swapped = New-Object System.Collections.ArrayList
 # Read before anything is switched: bindings without SNI on one address and port share an HTTP.sys entry, so the
-# first one switched would make the rest look as if they already held a certificate.
-$hadCertificate = @{}
-foreach ($b in $Bindings) { $k = Get-SslKey $b; if (-not $hadCertificate.ContainsKey($k)) { $hadCertificate[$k] = [bool](Get-SslEntry $k) } }
+# first one switched would make the rest look as if they already held this certificate, and each binding on an entry
+# has to report what the entry held before the run.
+$before = @{}
+foreach ($b in $Bindings) { $k = Get-SslKey $b; if (-not $before.ContainsKey($k)) { $before[$k] = Get-SslEntry $k } }
 try {
   for ($i = 0; $i -lt $Bindings.Count; $i++) {
     $b = $Bindings[$i]
@@ -411,9 +429,12 @@ try {
     }
     $sslKey = Get-SslKey $b
     $previous = Get-SslEntry $sslKey
-    if (-not $created -and -not $hadCertificate[$sslKey]) { $Result.unboundBindings += $i }
-    if ($previous -and $previous.Thumb -ne $Thumb -and -not ($Managed -contains $previous.Thumb)) {
-      $Result.replacedForeign += @{ index = $i; thumbprint = $previous.Thumb; store = $previous.Store }
+    $was = $before[$sslKey]
+    if (-not $was) {
+      $Result.emptyBindings += $i
+      if (-not $created) { $Result.unboundBindings += $i }
+    } elseif ($was.Thumb -ne $Thumb -and -not ($Managed -contains $was.Thumb)) {
+      $Result.replacedForeign += @{ index = $i; thumbprint = $was.Thumb; store = $was.Store }
     }
     [void]$swapped.Add(@{ Binding = $b; Key = $sslKey; Previous = $previous; Created = $created })
     if ($previous -and $previous.Thumb -eq $Thumb -and $previous.Store -eq $StoreName) { continue }
@@ -566,7 +587,8 @@ export const buildStoreRemoveScript = (input: TStoreRemoveInput): string =>
         hostname: binding.hostname ?? "",
         sni: binding.sni,
         created: binding.created,
-        previous: binding.previous ?? null
+        previous: binding.previous ?? null,
+        emptyBefore: binding.emptyBefore ?? false
       })),
       managed: input.managed
     }),
@@ -593,6 +615,7 @@ export const parseStoreSyncResult = (stdout: string): TStoreSyncResult | undefin
       imported: Boolean(parsed.imported),
       createdBindings: asIndexes(parsed.createdBindings),
       unboundBindings: asIndexes(parsed.unboundBindings),
+      emptyBindings: asIndexes(parsed.emptyBindings),
       replacedForeign: (Array.isArray(parsed.replacedForeign) ? parsed.replacedForeign : [parsed.replacedForeign])
         .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
         .map((item) => ({ index: Number(item.index), thumbprint: String(item.thumbprint), store: String(item.store) })),

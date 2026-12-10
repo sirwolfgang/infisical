@@ -320,6 +320,15 @@ describe("Windows Server IIS sync run", () => {
     expect(executeWinRMGatewayOperation).not.toHaveBeenCalled();
   });
 
+  test("removing a linked certificate that never reached the server goes ahead on a sync with bindings", async () => {
+    const rows = [{ id: "row-1", certificateId: "c1" }];
+    const removal = harness({ bindings: [shop], rows, record: { installed: [], bindings: [] } });
+    await removal.factory.removeCertificates(removal.pkiSync, ["shop"], {
+      certificateMap: asMap({ shop: { issued: oldCert, certificateId: "c1" } })
+    });
+    expect(removal.certificateSyncDAL.removeCertificates).toHaveBeenCalledWith("sync", ["c1"]);
+  });
+
   test("removing a certificate while another linked certificate replaces it on the bindings goes ahead", async () => {
     const rows = [
       { id: "row-1", certificateId: "c1", externalIdentifier: oldCert.thumbprint },
