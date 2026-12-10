@@ -553,7 +553,9 @@ export const windowsCertificateStorePkiSyncFactory = ({
         encryptedCredentials?: unknown;
       };
     },
-    self: TPkiSyncWithCredentials
+    self: TPkiSyncWithCredentials,
+    // Hosts of the connections already decrypted in this check, so each connection is decrypted once.
+    decryptedHosts: Map<string, Promise<string | undefined>>
   ): Promise<string | undefined> => {
     const { connection } = sync;
     let host: string | undefined;
@@ -562,18 +564,26 @@ export const windowsCertificateStorePkiSyncFactory = ({
     } else if (connection.app === AppConnection.WinRM && sync.connectionId === self.connectionId) {
       host = String(self.connection.credentials.host ?? "");
     } else if (connection.app === AppConnection.WinRM && Buffer.isBuffer(connection.encryptedCredentials)) {
-      try {
-        host = (
-          (await decryptAppConnectionCredentials({
+      const { encryptedCredentials } = connection;
+      const cacheKey = sync.connectionId ?? `sync:${sync.id}`;
+      if (!decryptedHosts.has(cacheKey)) {
+        decryptedHosts.set(
+          cacheKey,
+          decryptAppConnectionCredentials({
             orgId: connection.orgId,
-            encryptedCredentials: connection.encryptedCredentials,
+            encryptedCredentials,
             kmsDataKeyService,
             projectId: connection.projectId
-          })) as { host?: string }
-        ).host;
-      } catch (error) {
-        logger.warn(error, `Could not read the connection of Windows Server IIS sync [syncId=${sync.id}]`);
+          }).then(
+            (credentials) => (credentials as { host?: string }).host,
+            (error: unknown) => {
+              logger.warn(error, `Could not read the connection of Windows Server IIS sync [syncId=${sync.id}]`);
+              return undefined;
+            }
+          )
+        );
       }
+      host = await decryptedHosts.get(cacheKey);
     }
     if (!host) return undefined;
     // A sync on this sync's own connection takes the route this run connects through.
@@ -601,16 +611,21 @@ export const windowsCertificateStorePkiSyncFactory = ({
     // count too, so the server is compared, not the connection. The other sync may be in an application the caller can't see, so the
     // message doesn't name it. Two names for one server (an IP address and a hostname) still look like two servers.
     if (bindings.length > 0) {
-      const server = await serverOf(pkiSync, pkiSync);
+      // Only a sync that lists one of these SSL entries can clash, so only its server is looked up.
+      const ownKeys = new Set(bindings.map(sslEntryKey));
       const candidates = (
         await pkiSyncDAL.findByDestinationAndOrgId(PkiSync.WindowsCertificateStore, pkiSync.connection.orgId)
       ).filter(
         (other) =>
           other.id !== pkiSync.id &&
-          ((other.syncOptions as Partial<TWindowsCertificateStorePkiSyncOptions>)?.iisBindings ?? []).length > 0
+          ((other.syncOptions as Partial<TWindowsCertificateStorePkiSyncOptions>)?.iisBindings ?? []).some((binding) =>
+            ownKeys.has(sslEntryKey(binding))
+          )
       );
+      const decryptedHosts = new Map<string, Promise<string | undefined>>();
+      const server = candidates.length > 0 ? await serverOf(pkiSync, pkiSync, decryptedHosts) : undefined;
       const candidateServers = server
-        ? await Promise.all(candidates.map((candidate) => serverOf(candidate, pkiSync)))
+        ? await Promise.all(candidates.map((candidate) => serverOf(candidate, pkiSync, decryptedHosts)))
         : [];
       const others = server ? candidates.filter((_, index) => candidateServers[index] === server) : [];
       for (const other of others) {

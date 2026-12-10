@@ -190,19 +190,20 @@ const harness = ({
     })
   };
 
+  // Connection credentials and private keys are stored as plain text in these tests.
+  const kmsDataKeyService = {
+    createCipherPairWithDataKey: vi.fn(async () => ({
+      decryptor: ({ cipherTextBlob }: { cipherTextBlob: Buffer }) => cipherTextBlob
+    })),
+    getProjectCertificateKmsKeyId: vi.fn(async () => "kms")
+  };
   const factory = windowsCertificateStorePkiSyncFactory({
     certificateSyncDAL,
     certificateDAL,
     pkiSyncDAL,
     gatewayV2Service: { getGatewayById: vi.fn(async () => ({ name: "gateway" })) },
     keyStore: {},
-    // Connection credentials and private keys are stored as plain text in these tests.
-    kmsDataKeyService: {
-      createCipherPairWithDataKey: vi.fn(async () => ({
-        decryptor: ({ cipherTextBlob }: { cipherTextBlob: Buffer }) => cipherTextBlob
-      })),
-      getProjectCertificateKmsKeyId: vi.fn(async () => "kms")
-    },
+    kmsDataKeyService,
     certificateSecretDAL: {
       findOne: vi.fn(async ({ certId }: { certId: string }) => {
         if (certId === "unreadable") throw new Error("KMS unavailable");
@@ -236,7 +237,7 @@ const harness = ({
       bindings: { created?: boolean }[];
       keyAccess: string[];
     };
-  return { factory, pkiSync, scripts, certificateSyncDAL, certificateDAL, pkiSyncDAL, savedRecord };
+  return { factory, pkiSync, scripts, certificateSyncDAL, certificateDAL, pkiSyncDAL, savedRecord, kmsDataKeyService };
 };
 
 const asMap = (entries: Record<string, { issued: TIssued; certificateId: string }>): TCertificateMap =>
@@ -811,6 +812,29 @@ describe("Windows Server IIS sync run", () => {
       release: Array<{ previous: unknown }>;
     };
     expect(remove.release[0].previous).toEqual(foreign);
+  });
+
+  test("only a sync that lists one of the same SSL entries has its connection read, once per connection", async () => {
+    const onConnection = (id: string, connectionId: string, binding: typeof shop) => ({
+      id,
+      name: id,
+      connectionId,
+      destinationConfig: {},
+      syncOptions: { iisBindings: [binding] },
+      connection: { app: "winrm", orgId: "org", encryptedCredentials: Buffer.from(JSON.stringify({ host: "web-02" })) }
+    });
+    const run = harness({
+      bindings: [shop],
+      rows: [{ id: "row-1", certificateId: "c1" }],
+      record: { installed: [], bindings: [] },
+      otherSyncs: [
+        onConnection("same-entry-1", "connection-b", { ...shop, siteName: "blog" }),
+        onConnection("same-entry-2", "connection-b", { ...shop, siteName: "wiki" }),
+        onConnection("other-port", "connection-c", { ...shop, port: 8443 })
+      ]
+    });
+    await run.factory.syncCertificates(run.pkiSync, asMap({ shop: { issued: oldCert, certificateId: "c1" } }));
+    expect(run.kmsDataKeyService.createCipherPairWithDataKey).toHaveBeenCalledTimes(1);
   });
 
   test("a binding another sync on the same server also lists is refused, on any connection, without naming that sync", async () => {

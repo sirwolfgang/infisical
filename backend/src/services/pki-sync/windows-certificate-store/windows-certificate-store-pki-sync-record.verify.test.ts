@@ -132,6 +132,8 @@ type TRemoveInput = {
 // INSTALL_STEPS in windows-certificate-store-pki-sync-script.ts, reduced to what the record depends on. Every
 // certificate on the server that the sync didn't install was set by IIS, so the preflight never refuses one; a
 // certificate another program set is refused before anything changes and is checked only on a real server.
+const reached = { bindingInstalls: 0, bindingReleases: 0 };
+
 const simulateInstall = (world: TWorld, input: TInstallInput, fault: TFault) => {
   const { server } = world;
   const thumb = input.thumbprint;
@@ -363,10 +365,17 @@ describe("Windows Certificate Store sync record, every order of events", () => {
     }
   } as unknown as Parameters<typeof windowsCertificateStorePkiSyncFactory>[0]);
 
+  // The queue records any thrown error as a failed run, but a TypeError or ReferenceError here means the harness
+  // stopped reaching the code it checks, so it fails the test instead of passing on fewer paths.
+  const rethrowHarnessError = (error: unknown) => {
+    if (error instanceof TypeError || error instanceof ReferenceError) throw error;
+  };
+
   const pkiSyncOf = (w: TWorld) =>
     ({
       id: "sync",
       connectionId: "connection",
+      connection: { app: "winrm", orgId: "org", gatewayId: "gateway", credentials: { host: "web-01" } },
       destinationConfig: { store: "My" },
       syncOptions: {
         iisBindings: BINDING_SETS[w.bindingSet],
@@ -396,7 +405,7 @@ describe("Windows Certificate Store sync record, every order of events", () => {
     run: async (w) => {
       ctx.fault = fault;
       // The job in pki-sync-queue.ts records a thrown sync as failed and carries on.
-      await factory.syncCertificates(pkiSyncOf(w), mapOf(w)).catch(() => undefined);
+      await factory.syncCertificates(pkiSyncOf(w), mapOf(w)).catch(rethrowHarnessError);
     }
   });
   // $handleRemoveCertificatesJob in pki-sync-queue.ts with certificateIdsToRemove.
@@ -414,7 +423,8 @@ describe("Windows Certificate Store sync record, every order of events", () => {
         .then(() => {
           w.removeStatus = "succeeded";
         })
-        .catch(() => {
+        .catch((error: unknown) => {
+          rethrowHarnessError(error);
           w.removeStatus = "failed";
         });
     }
@@ -574,8 +584,13 @@ describe("Windows Certificate Store sync record, every order of events", () => {
       const input = JSON.parse((literal?.[1] ?? "{}").split("''").join("'")) as Record<string, unknown>;
       let result: unknown = {};
       try {
-        if (input.pfx) result = simulateInstall(ctx.world, input as unknown as TInstallInput, ctx.fault);
-        else if (!("secret" in input)) result = simulateRemove(ctx.world, input as unknown as TRemoveInput, ctx.fault);
+        if (input.pfx) {
+          if ((input as unknown as TInstallInput).bindings.length) reached.bindingInstalls += 1;
+          result = simulateInstall(ctx.world, input as unknown as TInstallInput, ctx.fault);
+        } else if (!("secret" in input)) {
+          if ((input as unknown as TRemoveInput).release.length) reached.bindingReleases += 1;
+          result = simulateRemove(ctx.world, input as unknown as TRemoveInput, ctx.fault);
+        }
       } catch (err) {
         if (!(err instanceof ScriptExit)) throw err;
         return {
@@ -637,5 +652,8 @@ describe("Windows Certificate Store sync record, every order of events", () => {
     // eslint-disable-next-line no-console
     console.log(`Windows Certificate Store sync record: ${seen.size} states explored to depth ${DEPTH}.`);
     expect(violations).toEqual([]);
+    // A check that never reaches a binding install or release proves nothing about bindings.
+    expect(reached.bindingInstalls).toBeGreaterThan(0);
+    expect(reached.bindingReleases).toBeGreaterThan(0);
   }, 600_000);
 });
