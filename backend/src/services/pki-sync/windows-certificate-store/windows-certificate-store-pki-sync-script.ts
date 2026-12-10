@@ -321,10 +321,10 @@ if ($Bindings.Count -gt 0) {
       if (([int]$wb.sslFlags) -band 1) { $inIis = 'on' }
       throw ('Binding ' + $label + ' has SNI ' + $inIis + ' in IIS, which differs from this sync''s settings. Change one so they match, then sync again.')
     }
-    # A certificate the sync didn't install is replaced only when IIS set it. Another program's entry on the port,
-    # such as the WinRM listener's, is never taken.
+    # Only an entry IIS set is switched. Another program's entry on the port, such as the WinRM listener's, is never
+    # taken, even when it already holds this certificate from another store.
     $bound = Get-SslEntry (Get-SslKey $b)
-    if ($bound -and $bound.Thumb -ne $Thumb -and $bound.AppId -ne $IisAppId) {
+    if ($bound -and $bound.AppId -ne $IisAppId -and -not ($bound.Thumb -eq $Thumb -and $bound.Store -eq $StoreName)) {
       throw ('Binding ' + $label + ' uses certificate ' + $bound.Thumb + ', which another program set (application ID ' + $bound.AppId + '), not IIS. The sync replaces only certificates IIS set. Choose another binding.')
     }
   }

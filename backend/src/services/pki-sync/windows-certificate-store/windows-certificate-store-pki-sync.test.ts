@@ -914,7 +914,9 @@ describe("Windows Server IIS release of a shared or replaced binding", () => {
 
   test("replaces only a certificate IIS set, never another program's", () => {
     const install = buildStoreInstallScript(installInput);
-    expect(install).toContain("if ($bound -and $bound.Thumb -ne $Thumb -and $bound.AppId -ne $IisAppId) {");
+    expect(install).toContain(
+      "if ($bound -and $bound.AppId -ne $IisAppId -and -not ($bound.Thumb -eq $Thumb -and $bound.Store -eq $StoreName)) {"
+    );
     expect(install).not.toContain("-not ($Managed -contains $bound.Thumb) -and $bound.AppId");
     expect(install).toContain(
       "$Result.replacedForeign += @{ index = $i; thumbprint = $was.Thumb; store = $was.Store }"
