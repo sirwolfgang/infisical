@@ -877,24 +877,60 @@ describe("Windows Server IIS intermediate certificates", () => {
 describe("Windows Server IIS removal while bindings serve the certificate", () => {
   const assertion = getPkiSyncUnlinkAssertion(PkiSync.WindowsCertificateStore)!;
   const sync = (syncOptions: Record<string, unknown>) => ({ syncOptions, destinationConfig: {} });
+  const pem = (type: "rsa" | "ec") =>
+    (type === "rsa"
+      ? nodeCrypto.generateKeyPairSync("rsa", { modulusLength: 2048 })
+      : nodeCrypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+    ).privateKey
+      .export({ format: "pem", type: "pkcs8" })
+      .toString();
+  // Private keys stored for each certificate, kept as plain text by a pass-through KMS.
+  const keys: Record<string, string> = { rsa: pem("rsa"), ec: pem("ec") };
+  const certificateKeyDeps = {
+    certificateDAL: {
+      primaryNode: () => undefined,
+      findActiveCertificatesByIds: async (ids: string[]) => ids.map((id) => ({ id, projectId: "project" }))
+    },
+    certificateSecretDAL: {
+      findOne: async ({ certId }: { certId: string }) =>
+        keys[certId] ? { encryptedPrivateKey: Buffer.from(keys[certId]) } : undefined
+    },
+    kmsDataKeyService: { getProjectCertificateKmsKeyId: async () => "kms" },
+    kmsKeyService: {
+      decryptWithKmsKey:
+        async () =>
+        async ({ cipherTextBlob }: { cipherTextBlob: Buffer }) =>
+          cipherTextBlob
+    }
+  } as unknown as Parameters<typeof assertion>[0]["certificateKeyDeps"];
+  const run = (syncOptions: Record<string, unknown>, remainingCertificateIds: string[]) =>
+    assertion({
+      pkiSync: sync(syncOptions),
+      remainingCertificateCount: remainingCertificateIds.length,
+      remainingCertificateIds,
+      unlinkedAtDestinationCount: 1,
+      certificateKeyDeps
+    });
 
-  test("unlinking the only certificate the bindings serve is refused when the sync removes certificates", () => {
-    expect(() =>
-      assertion({
-        pkiSync: sync({ canRemoveCertificates: true, iisBindings: [binding] }),
-        remainingCertificateCount: 0,
-        unlinkedAtDestinationCount: 1
-      })
-    ).toThrow("unlinks the certificate the sync's IIS bindings serve");
+  test("unlinking the only certificate the bindings serve is refused when the sync removes certificates", async () => {
+    await expect(run({ canRemoveCertificates: true, iisBindings: [binding] }, [])).rejects.toThrow(
+      "unlinks the certificate the sync's IIS bindings serve"
+    );
   });
 
-  test("is allowed with a replacement, without bindings, or when the sync doesn't remove certificates", () => {
-    const allowed = [
-      { pkiSync: sync({ canRemoveCertificates: true, iisBindings: [binding] }), remainingCertificateCount: 1 },
-      { pkiSync: sync({ canRemoveCertificates: true, iisBindings: [] }), remainingCertificateCount: 0 },
-      { pkiSync: sync({ canRemoveCertificates: false, iisBindings: [binding] }), remainingCertificateCount: 0 }
-    ];
-    allowed.forEach((args) => expect(() => assertion({ ...args, unlinkedAtDestinationCount: 1 })).not.toThrow());
+  test("a remaining certificate the sync can't import is no replacement", async () => {
+    for (const remaining of [["ec"], ["no-key"]]) {
+      // eslint-disable-next-line no-await-in-loop
+      await expect(run({ canRemoveCertificates: true, iisBindings: [binding] }, remaining)).rejects.toThrow(
+        "unlinks the certificate the sync's IIS bindings serve"
+      );
+    }
+  });
+
+  test("is allowed with a replacement, without bindings, or when the sync doesn't remove certificates", async () => {
+    await expect(run({ canRemoveCertificates: true, iisBindings: [binding] }, ["ec", "rsa"])).resolves.toBeUndefined();
+    await expect(run({ canRemoveCertificates: true, iisBindings: [] }, [])).resolves.toBeUndefined();
+    await expect(run({ canRemoveCertificates: false, iisBindings: [binding] }, [])).resolves.toBeUndefined();
   });
 });
 

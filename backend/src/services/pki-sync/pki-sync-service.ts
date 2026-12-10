@@ -111,6 +111,7 @@ import {
   TTriggerPkiSyncSyncCertificatesByIdDTO,
   TUpdatePkiSyncDTO
 } from "./pki-sync-types";
+import { TWindowsStoreCertificateKeyDeps } from "./windows-certificate-store/windows-certificate-store-pki-sync-fns";
 
 type TPkiSyncServiceFactoryDep = {
   pkiSyncDAL: Pick<
@@ -130,8 +131,11 @@ type TPkiSyncServiceFactoryDep = {
     | "countCertificatesMatchingSyncFilters"
     | "findReadableCertificateIds"
     | "findLatestCertificatesByOrderIds"
+    | "findActiveCertificatesByIds"
     | "primaryNode"
   >;
+  certificateSecretDAL: TWindowsStoreCertificateKeyDeps["certificateSecretDAL"];
+  kmsKeyService: TWindowsStoreCertificateKeyDeps["kmsKeyService"];
   pkiApplicationProfileDAL: Pick<TPkiApplicationProfileDALFactory, "findByApplicationId">;
   certificateSyncDAL: Pick<
     TCertificateSyncDALFactory,
@@ -190,6 +194,8 @@ export const pkiSyncServiceFactory = ({
   licenseService,
   keyStore,
   kmsDataKeyService,
+  certificateSecretDAL,
+  kmsKeyService,
   pkiSyncQueue,
   pkiSyncHealthCheckQueue,
   auditLogService
@@ -635,7 +641,13 @@ export const pkiSyncServiceFactory = ({
   ): Promise<{ linked: TPkiSyncCertificateRef[]; unlinked: TPkiSyncCertificateRef[] }> => {
     const diff = await computePkiSyncCertificateDiff(pkiSync, filters, { certificateDAL, certificateSyncDAL });
     assertPkiSyncCanHoldMatchedCertificates(pkiSync, diff.matched.length);
-    await assertPkiSyncUnlinkAllowed(pkiSync, diff, certificateSyncDAL, opts.removalOptions);
+    await assertPkiSyncUnlinkAllowed(
+      pkiSync,
+      diff,
+      certificateSyncDAL,
+      { certificateDAL, certificateSecretDAL, kmsDataKeyService, kmsKeyService },
+      opts.removalOptions
+    );
     return applyPkiSyncCertificateDiff(
       pkiSync,
       diff,
@@ -990,7 +1002,14 @@ export const pkiSyncServiceFactory = ({
     });
 
     if (syncOptions || destinationConfig) {
-      const existingCount = (await certificateSyncDAL.findByPkiSyncId(id)).length;
+      // Only a live certificate counts, as when a filter links one: a renewed, revoked or expired certificate the sync
+      // still lists until its copy is deleted is never synced again.
+      const existingCount = (
+        await certificateDAL.findActiveCertificatesByIds(
+          (await certificateSyncDAL.findByPkiSyncId(id)).map((record) => record.certificateId),
+          certificateDAL.primaryNode()
+        )
+      ).length;
       assertPkiSyncCertificateCapsAllowCount(
         pkiSync.destination,
         effectiveSyncOptions,

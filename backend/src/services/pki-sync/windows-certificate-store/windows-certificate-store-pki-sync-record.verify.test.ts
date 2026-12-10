@@ -332,7 +332,7 @@ describe("Windows Certificate Store sync record, every order of events", () => {
     certificateDAL: {
       primaryNode: () => primary,
       findActiveCertificatesByIds: async (ids: TCertId[]) =>
-        ids.filter((id) => isActive(ctx.world, id)).map((id) => ({ id })),
+        ids.filter((id) => isActive(ctx.world, id)).map((id) => ({ id, projectId: "project" })),
       find: async (filter: { $in: { id: TCertId[] } }) =>
         filter.$in.id.map((id) => ({ id, renewedByCertificateId: ctx.world.certs[id].renewedBy }))
     },
@@ -347,7 +347,20 @@ describe("Windows Certificate Store sync record, every order of events", () => {
       }
     },
     gatewayV2Service: { getGatewayById: async () => ({ name: "gateway" }) },
-    keyStore: {}
+    keyStore: {},
+    // Every certificate has its RSA key in Infisical, kept as plain text by a pass-through KMS.
+    certificateSecretDAL: {
+      findOne: async ({ certId }: { certId: TCertId }) => ({
+        encryptedPrivateKey: Buffer.from(issued[certId].privateKey)
+      })
+    },
+    kmsDataKeyService: { getProjectCertificateKmsKeyId: async () => "kms" },
+    kmsKeyService: {
+      decryptWithKmsKey:
+        async () =>
+        async ({ cipherTextBlob }: { cipherTextBlob: Buffer }) =>
+          cipherTextBlob
+    }
   } as unknown as Parameters<typeof windowsCertificateStorePkiSyncFactory>[0]);
 
   const pkiSyncOf = (w: TWorld) =>

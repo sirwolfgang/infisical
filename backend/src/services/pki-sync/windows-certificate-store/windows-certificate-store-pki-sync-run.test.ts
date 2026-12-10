@@ -16,7 +16,8 @@ vi.mock("@app/services/app-connection/winrm", () => ({ executeWinRMGatewayOperat
 vi.mock("../pki-sync-winrm-target-fns", () => ({
   buildWinRMTarget: vi.fn(async () => ({ credentials: { host: "web-01" }, gatewayId: "gateway" }))
 }));
-vi.mock("@app/services/certificate/certificate-fns", () => ({
+vi.mock("@app/services/certificate/certificate-fns", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@app/services/certificate/certificate-fns")>()),
   generatePkcs12FromCertificate: vi.fn(async () => Buffer.from("pfx"))
 }));
 
@@ -83,6 +84,7 @@ const harness = ({
   accounts = [],
   otherSyncs = [],
   active = [],
+  keys = {},
   canRemoveCertificates = false
 }: {
   bindings: (typeof shop)[];
@@ -110,8 +112,9 @@ const harness = ({
       encryptedCredentials?: Buffer;
     };
   }>;
-  // Certificates that are active and not renewed.
+  // Certificates that are active and not renewed, each with the private key Infisical holds for it, if any.
   active?: string[];
+  keys?: Record<string, string>;
   canRemoveCertificates?: boolean;
 }) => {
   const syncRow: Record<string, unknown> = {
@@ -164,7 +167,7 @@ const harness = ({
   const certificateDAL = {
     primaryNode: () => PRIMARY,
     findActiveCertificatesByIds: vi.fn(async (ids: string[]) =>
-      ids.filter((id) => active.includes(id)).map((id) => ({ id }))
+      ids.filter((id) => active.includes(id)).map((id) => ({ id, projectId: "project" }))
     ),
     find: vi.fn(async () => renewed.map((id) => ({ id, renewedByCertificateId: "replacement" })))
   };
@@ -193,11 +196,24 @@ const harness = ({
     pkiSyncDAL,
     gatewayV2Service: { getGatewayById: vi.fn(async () => ({ name: "gateway" })) },
     keyStore: {},
-    // Connection credentials are stored as plain JSON in these tests.
+    // Connection credentials and private keys are stored as plain text in these tests.
     kmsDataKeyService: {
       createCipherPairWithDataKey: vi.fn(async () => ({
         decryptor: ({ cipherTextBlob }: { cipherTextBlob: Buffer }) => cipherTextBlob
-      }))
+      })),
+      getProjectCertificateKmsKeyId: vi.fn(async () => "kms")
+    },
+    certificateSecretDAL: {
+      findOne: vi.fn(async ({ certId }: { certId: string }) =>
+        keys[certId] ? { encryptedPrivateKey: Buffer.from(keys[certId]) } : undefined
+      )
+    },
+    kmsKeyService: {
+      decryptWithKmsKey: vi.fn(
+        async () =>
+          async ({ cipherTextBlob }: { cipherTextBlob: Buffer }) =>
+            cipherTextBlob
+      )
     }
   } as unknown as Parameters<typeof windowsCertificateStorePkiSyncFactory>[0]);
 
@@ -365,7 +381,7 @@ describe("Windows Server IIS sync run", () => {
       bindings: []
     };
 
-    const removal = harness({ bindings: [shop], rows, record, active: ["c2"] });
+    const removal = harness({ bindings: [shop], rows, record, active: ["c2"], keys: { c2: newCert.privateKey } });
     await expect(
       removal.factory.removeCertificates(removal.pkiSync, ["shop"], {
         certificateMap: asMap({ shop: { issued: newCert, certificateId: "c2" } })
@@ -375,6 +391,25 @@ describe("Windows Server IIS sync run", () => {
     );
     expect(removal.certificateSyncDAL.removeCertificates).not.toHaveBeenCalled();
     expect(executeWinRMGatewayOperation).not.toHaveBeenCalled();
+  });
+
+  test("removing the certificate the bindings serve is refused while the only other linked one can't be imported", async () => {
+    const rows = [
+      { id: "row-1", certificateId: "c1", externalIdentifier: oldCert.thumbprint },
+      { id: "row-2", certificateId: "c2" }
+    ];
+    const record = { installed: [{ thumbprint: oldCert.thumbprint, store: "My", certificateId: "c1" }], bindings: [] };
+
+    // c2 is active but Infisical holds no private key for it, as for a certificate issued from an external CSR.
+    const removal = harness({ bindings: [shop], rows, record, active: ["c1", "c2"] });
+    await expect(
+      removal.factory.removeCertificates(removal.pkiSync, ["shop"], {
+        certificateMap: asMap({ shop: { issued: oldCert, certificateId: "c1" } })
+      })
+    ).rejects.toThrow(
+      "The sync's IIS bindings serve this certificate (https *:443 on site 'shop'), so nothing was removed."
+    );
+    expect(removal.certificateSyncDAL.removeCertificates).not.toHaveBeenCalled();
   });
 
   test("removing a linked certificate that never reached the server goes ahead on a sync with bindings", async () => {
@@ -393,7 +428,14 @@ describe("Windows Server IIS sync run", () => {
     ];
     const record = { installed: [{ thumbprint: oldCert.thumbprint, store: "My", certificateId: "c1" }], bindings: [] };
 
-    const removal = harness({ bindings: [shop], rows, record, removeResult: { deleted: [0] }, active: ["c1", "c2"] });
+    const removal = harness({
+      bindings: [shop],
+      rows,
+      record,
+      removeResult: { deleted: [0] },
+      active: ["c1", "c2"],
+      keys: { c2: newCert.privateKey }
+    });
     await removal.factory.removeCertificates(removal.pkiSync, ["shop"], {
       certificateMap: asMap({ shop: { issued: oldCert, certificateId: "c1" } })
     });

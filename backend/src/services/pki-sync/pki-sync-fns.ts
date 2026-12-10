@@ -98,6 +98,7 @@ import {
   ONE_CERTIFICATE_WITH_BINDINGS_MESSAGE,
   runWindowsCertificateStoreHealthCheck,
   testWindowsCertificateStoreReachability,
+  TWindowsStoreCertificateKeyDeps,
   windowsCertificateStorePkiSyncFactory
 } from "./windows-certificate-store/windows-certificate-store-pki-sync-fns";
 import { WINDOWS_SERVER_PKI_SYNC_LIST_OPTION } from "./windows-server/windows-server-pki-sync-constants";
@@ -167,9 +168,11 @@ export const doesPkiSyncRunKeepLocksAlive = (destination: PkiSync) =>
 type TPkiSyncUnlinkAssertion = (args: {
   pkiSync: { syncOptions: unknown; destinationConfig: unknown };
   remainingCertificateCount: number;
+  remainingCertificateIds: string[];
   unlinkedAtDestinationCount: number;
   removalOptions?: TPkiSyncRemovalOptions;
-}) => void;
+  certificateKeyDeps: TWindowsStoreCertificateKeyDeps;
+}) => void | Promise<void>;
 
 const PKI_SYNC_UNLINK_ASSERTIONS: Partial<Record<PkiSync, TPkiSyncUnlinkAssertion>> = {
   [PkiSync.PaloAltoNetworksSslTlsProfile]: assertPaloAltoNetworksUnlinkKeepsProfileCertificate,
@@ -364,6 +367,8 @@ export const PkiSyncFns = {
     dependencies: {
       appConnectionDAL: Pick<TAppConnectionDALFactory, "findById" | "updateById" | "update">;
       kmsDataKeyService: TKmsDataKeyService;
+      certificateSecretDAL: TWindowsStoreCertificateKeyDeps["certificateSecretDAL"];
+      kmsKeyService: TWindowsStoreCertificateKeyDeps["kmsKeyService"];
       certificateDAL: TCertificateDALFactory;
       certificateSyncDAL: TCertificateSyncDALFactory;
       pkiSyncDAL: Pick<
@@ -526,7 +531,9 @@ export const PkiSyncFns = {
           gatewayV2Service: dependencies.gatewayV2Service,
           gatewayPoolService: dependencies.gatewayPoolService,
           keyStore: dependencies.keyStore,
-          kmsDataKeyService: dependencies.kmsDataKeyService
+          kmsDataKeyService: dependencies.kmsDataKeyService,
+          certificateSecretDAL: dependencies.certificateSecretDAL,
+          kmsKeyService: dependencies.kmsKeyService
         }).syncCertificates(pkiSync, certificateMap);
       }
       case PkiSync.NutanixPrismCentral: {
@@ -688,6 +695,8 @@ export const PkiSyncFns = {
     dependencies: {
       appConnectionDAL: Pick<TAppConnectionDALFactory, "findById" | "updateById" | "update">;
       kmsDataKeyService: TKmsDataKeyService;
+      certificateSecretDAL: TWindowsStoreCertificateKeyDeps["certificateSecretDAL"];
+      kmsKeyService: TWindowsStoreCertificateKeyDeps["kmsKeyService"];
       certificateSyncDAL: TCertificateSyncDALFactory;
       certificateDAL: TCertificateDALFactory;
       certificateMap: TCertificateMap;
@@ -900,7 +909,9 @@ export const PkiSyncFns = {
           gatewayV2Service: dependencies.gatewayV2Service,
           gatewayPoolService: dependencies.gatewayPoolService,
           keyStore: dependencies.keyStore,
-          kmsDataKeyService: dependencies.kmsDataKeyService
+          kmsDataKeyService: dependencies.kmsDataKeyService,
+          certificateSecretDAL: dependencies.certificateSecretDAL,
+          kmsKeyService: dependencies.kmsKeyService
         }).removeCertificates(pkiSync, certificateNames, { certificateMap: dependencies.certificateMap });
         break;
       }

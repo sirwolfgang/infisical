@@ -4879,6 +4879,8 @@ export const registerRoutes = async (
     pkiSyncHealthCheckQueue,
     auditLogService,
     kmsDataKeyService,
+    certificateSecretDAL,
+    kmsKeyService,
     pkiApplicationProfileDAL,
     pkiApplicationDAL
   });

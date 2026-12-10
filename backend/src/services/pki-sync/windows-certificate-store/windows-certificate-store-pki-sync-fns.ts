@@ -1,12 +1,12 @@
 /* eslint-disable no-await-in-loop */
 import RE2 from "re2";
 
-import { TKmsDataKeyService } from "@app/domains/platform/kms-core/ce/module";
+import { TKmsDataKeyService, TKmsKeyService } from "@app/domains/platform/kms-core/ce/module";
 import { TGatewayPoolServiceFactory } from "@app/ee/services/gateway-pool/gateway-pool-service";
 import { TGatewayV2ServiceFactory } from "@app/ee/services/gateway-v2/gateway-v2-service";
 import { TKeyStoreFactory } from "@app/keystore/keystore";
 import { crypto } from "@app/lib/crypto/cryptography";
-import { BadRequestError } from "@app/lib/errors";
+import { BadRequestError, NotFoundError } from "@app/lib/errors";
 import { WinRmRpcEndpoint, WinRmRunCommandResult } from "@app/lib/gateway-v2/winrm-rpc";
 import { logger } from "@app/lib/logger";
 import { AppConnection } from "@app/services/app-connection/app-connection-enums";
@@ -14,7 +14,12 @@ import { decryptAppConnectionCredentials } from "@app/services/app-connection/ap
 import { executeWinRMGatewayOperation } from "@app/services/app-connection/winrm";
 import { TCertificateSyncDALFactory } from "@app/services/certificate-sync/certificate-sync-dal";
 import { TCertificateDALFactory } from "@app/services/certificate/certificate-dal";
-import { generatePkcs12FromCertificate, splitPemChain } from "@app/services/certificate/certificate-fns";
+import {
+  generatePkcs12FromCertificate,
+  getCertificateCredentials,
+  splitPemChain
+} from "@app/services/certificate/certificate-fns";
+import { TCertificateSecretDALFactory } from "@app/services/certificate/certificate-secret-dal";
 
 import { TPkiSyncDALFactory } from "../pki-sync-dal";
 import { PkiSync, PkiSyncStatus } from "../pki-sync-enums";
@@ -80,6 +85,8 @@ type TWindowsCertificateStorePkiSyncFactoryDeps = {
   gatewayPoolService?: Pick<TGatewayPoolServiceFactory, "resolveEffectiveGatewayId">;
   keyStore: Pick<TKeyStoreFactory, "getItem" | "setItemWithExpiry">;
   kmsDataKeyService: TKmsDataKeyService;
+  certificateSecretDAL: Pick<TCertificateSecretDALFactory, "findOne">;
+  kmsKeyService: TKmsKeyService;
 };
 
 type TGatewayDeps = TGatewayServices;
@@ -99,6 +106,55 @@ const isRsaKey = (privateKey: string) => {
   } catch {
     return false;
   }
+};
+
+const NO_PRIVATE_KEY_MESSAGE =
+  "This certificate has no private key in Infisical (for example, it was issued from an external CSR), so it cannot be imported into the Windows certificate store.";
+
+// Why the sync can't import a certificate into the Windows certificate store, or undefined when it can. Every check
+// that asks whether a certificate could go on a binding uses this, so it agrees with what a sync run does.
+const windowsStoreImportRefusal = (privateKey: string | undefined) => {
+  if (!privateKey) return NO_PRIVATE_KEY_MESSAGE;
+  if (!isRsaKey(privateKey)) {
+    return "The Windows Server IIS sync supports RSA certificates only. This certificate uses another key type.";
+  }
+  return undefined;
+};
+
+export type TWindowsStoreCertificateKeyDeps = {
+  certificateDAL: Pick<TCertificateDALFactory, "findActiveCertificatesByIds" | "primaryNode">;
+  certificateSecretDAL: Pick<TCertificateSecretDALFactory, "findOne">;
+  kmsDataKeyService: TKmsDataKeyService;
+  kmsKeyService: TKmsKeyService;
+};
+
+// The certificates among these that a sync would select and could import: active, not renewed, and with an RSA
+// private key in Infisical.
+export const findImportableWindowsStoreCertificateIds = async (
+  certificateIds: string[],
+  { certificateDAL, certificateSecretDAL, kmsDataKeyService, kmsKeyService }: TWindowsStoreCertificateKeyDeps
+) => {
+  if (certificateIds.length === 0) return [];
+  const active = await certificateDAL.findActiveCertificatesByIds(certificateIds, certificateDAL.primaryNode());
+  const importable = await Promise.all(
+    active.map(async (certificate) => {
+      const privateKey = await getCertificateCredentials({
+        certId: certificate.id,
+        projectId: certificate.projectId,
+        certificateSecretDAL,
+        kmsDataKeyService,
+        kmsKeyService
+      }).then(
+        ({ certPrivateKey }) => certPrivateKey,
+        (error: unknown) => {
+          if (error instanceof NotFoundError) return undefined;
+          throw error;
+        }
+      );
+      return windowsStoreImportRefusal(privateKey) ? undefined : certificate.id;
+    })
+  );
+  return importable.filter((id): id is string => Boolean(id));
 };
 
 // The intermediate CA certificates of a certificate's chain, as base64 DER. The certificate itself and any
@@ -310,28 +366,26 @@ const assertScriptFitsRunCommand = (script: string) => {
 
 // Unlinking the certificate a sync's IIS bindings serve, with none to replace it, would have every later run try to
 // delete a certificate the bindings still use, and fail.
-export const assertWindowsCertificateStoreUnlinkKeepsBindingCertificate = ({
+export const assertWindowsCertificateStoreUnlinkKeepsBindingCertificate = async ({
   pkiSync,
-  remainingCertificateCount,
-  unlinkedAtDestinationCount
+  remainingCertificateIds,
+  unlinkedAtDestinationCount,
+  certificateKeyDeps
 }: {
   pkiSync: { syncOptions: unknown };
-  remainingCertificateCount: number;
+  remainingCertificateIds: string[];
   unlinkedAtDestinationCount: number;
   removalOptions?: TPkiSyncRemovalOptions;
+  certificateKeyDeps: TWindowsStoreCertificateKeyDeps;
 }) => {
   const options = (pkiSync.syncOptions ?? {}) as Partial<TWindowsCertificateStorePkiSyncOptions>;
-  if (
-    !options.canRemoveCertificates ||
-    !options.iisBindings?.length ||
-    unlinkedAtDestinationCount === 0 ||
-    remainingCertificateCount > 0
-  )
-    return;
+  if (!options.canRemoveCertificates || !options.iisBindings?.length || unlinkedAtDestinationCount === 0) return;
+  // A remaining certificate the sync can't import never replaces the one on the bindings.
+  if ((await findImportableWindowsStoreCertificateIds(remainingCertificateIds, certificateKeyDeps)).length > 0) return;
 
   throw new BadRequestError({
     message:
-      "This change unlinks the certificate the sync's IIS bindings serve and leaves none to replace it, so the sync could not remove it from the server while the bindings use it. Take the bindings out of the sync's settings first, or select another certificate for the sync."
+      "This change unlinks the certificate the sync's IIS bindings serve and leaves no certificate the sync can install in its place (an RSA certificate whose private key Infisical holds), so the sync could not remove it from the server while the bindings use it. Take the bindings out of the sync's settings first, or select another certificate for the sync."
   });
 };
 
@@ -452,7 +506,9 @@ export const windowsCertificateStorePkiSyncFactory = ({
   gatewayV2Service,
   gatewayPoolService,
   keyStore,
-  kmsDataKeyService
+  kmsDataKeyService,
+  certificateSecretDAL,
+  kmsKeyService
 }: TWindowsCertificateStorePkiSyncFactoryDeps) => {
   const gatewayDeps = { gatewayV2Service, gatewayPoolService, keyStore };
 
@@ -631,22 +687,10 @@ export const windowsCertificateStorePkiSyncFactory = ({
         // eslint-disable-next-line no-continue
         continue;
       }
-      if (!data.privateKey) {
+      const refusal = windowsStoreImportRefusal(data.privateKey);
+      if (refusal !== undefined || !data.privateKey) {
         keepReplacedCopies(typeof data.certificateId === "string" ? data.certificateId : undefined);
-        failedUploads.push({
-          name,
-          error:
-            "This certificate has no private key in Infisical (for example, it was issued from an external CSR), so it cannot be imported into the Windows certificate store."
-        });
-        // eslint-disable-next-line no-continue
-        continue;
-      }
-      if (!isRsaKey(data.privateKey)) {
-        keepReplacedCopies(typeof data.certificateId === "string" ? data.certificateId : undefined);
-        failedUploads.push({
-          name,
-          error: "The Windows Server IIS sync supports RSA certificates only. This certificate uses another key type."
-        });
+        failedUploads.push({ name, error: refusal ?? NO_PRIVATE_KEY_MESSAGE });
         // eslint-disable-next-line no-continue
         continue;
       }
@@ -934,12 +978,19 @@ export const windowsCertificateStorePkiSyncFactory = ({
     // Checked before anything changes: the sync's bindings would keep serving the certificate, so the delete would
     // fail, and an unlinked certificate the bindings still use leaves every later run failing to clean it up.
     const bindings = ((pkiSync.syncOptions ?? {}) as Partial<TWindowsCertificateStorePkiSyncOptions>).iisBindings ?? [];
-    // Only a certificate the sync still selects (active and not renewed) can replace this one. A renewed, revoked or
-    // expired one can still be linked while its copy is in the store, but never goes back on the bindings.
+    // Only a certificate the next sync would put on the bindings replaces this one: one it selects (active, not
+    // renewed) and can import. A renewed, revoked or expired one can still be linked while its copy is in the store.
     const otherLinkedIds = records.map((record) => record.certificateId).filter((id) => !targetIds.has(id));
     const keepsAnotherCertificate =
       bindings.length > 0 &&
-      (await certificateDAL.findActiveCertificatesByIds(otherLinkedIds, certificateDAL.primaryNode())).length > 0;
+      (
+        await findImportableWindowsStoreCertificateIds(otherLinkedIds, {
+          certificateDAL,
+          certificateSecretDAL,
+          kmsDataKeyService,
+          kmsKeyService
+        })
+      ).length > 0;
     const servesTarget = state.installed.some(
       (entry) => !entry.removalRequested && entry.certificateId && targetIds.has(entry.certificateId)
     );
