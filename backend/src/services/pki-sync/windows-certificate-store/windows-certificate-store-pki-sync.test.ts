@@ -38,6 +38,8 @@ import {
   STORE_SYNC_RESULT_MARKER
 } from "./windows-certificate-store-pki-sync-script";
 
+vi.mock("@app/lib/logger", () => ({ logger: { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() } }));
+
 const options = (overrides: Record<string, unknown>) =>
   WindowsCertificateStorePkiSyncOptionsSchema.safeParse({ certificateNameSchema: "{{commonName}}", ...overrides });
 
@@ -892,8 +894,10 @@ describe("Windows Server IIS removal while bindings serve the certificate", () =
       findActiveCertificatesByIds: async (ids: string[]) => ids.map((id) => ({ id, projectId: "project" }))
     },
     certificateSecretDAL: {
-      findOne: async ({ certId }: { certId: string }) =>
-        keys[certId] ? { encryptedPrivateKey: Buffer.from(keys[certId]) } : undefined
+      findOne: async ({ certId }: { certId: string }) => {
+        if (certId === "unreadable") throw new Error("KMS unavailable");
+        return keys[certId] ? { encryptedPrivateKey: Buffer.from(keys[certId]) } : undefined;
+      }
     },
     kmsDataKeyService: { getProjectCertificateKmsKeyId: async () => "kms" },
     kmsKeyService: {
@@ -919,7 +923,7 @@ describe("Windows Server IIS removal while bindings serve the certificate", () =
   });
 
   test("a remaining certificate the sync can't import is no replacement", async () => {
-    for (const remaining of [["ec"], ["no-key"]]) {
+    for (const remaining of [["ec"], ["no-key"], ["unreadable"]]) {
       // eslint-disable-next-line no-await-in-loop
       await expect(run({ canRemoveCertificates: true, iisBindings: [binding] }, remaining)).rejects.toThrow(
         "unlinks the certificate the sync's IIS bindings serve"

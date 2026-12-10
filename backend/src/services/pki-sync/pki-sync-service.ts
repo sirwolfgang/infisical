@@ -58,7 +58,7 @@ import {
 } from "./pki-sync-filter-reconcile-fns";
 import {
   assertFiltersCannotExceedCertificateCap,
-  assertPkiSyncCertificateCapsAllowCount,
+  assertPkiSyncLinkedCertificatesFitCaps,
   assertPkiSyncLicense,
   getPkiSyncProviderCapabilities,
   getPkiSyncUnlinkAssertion,
@@ -96,6 +96,7 @@ import {
   TListPkiSyncsByProjectId,
   TPkiSync,
   TPkiSyncCertificate,
+  TPkiSyncCertificateKeyDeps,
   TPkiSyncCertificateOrder,
   TPkiSyncCertificateRef,
   TPkiSyncFilterPreview,
@@ -111,7 +112,6 @@ import {
   TTriggerPkiSyncSyncCertificatesByIdDTO,
   TUpdatePkiSyncDTO
 } from "./pki-sync-types";
-import { TWindowsStoreCertificateKeyDeps } from "./windows-certificate-store/windows-certificate-store-pki-sync-fns";
 
 type TPkiSyncServiceFactoryDep = {
   pkiSyncDAL: Pick<
@@ -134,8 +134,8 @@ type TPkiSyncServiceFactoryDep = {
     | "findActiveCertificatesByIds"
     | "primaryNode"
   >;
-  certificateSecretDAL: TWindowsStoreCertificateKeyDeps["certificateSecretDAL"];
-  kmsKeyService: TWindowsStoreCertificateKeyDeps["kmsKeyService"];
+  certificateSecretDAL: TPkiSyncCertificateKeyDeps["certificateSecretDAL"];
+  kmsKeyService: TPkiSyncCertificateKeyDeps["kmsKeyService"];
   pkiApplicationProfileDAL: Pick<TPkiApplicationProfileDALFactory, "findByApplicationId">;
   certificateSyncDAL: Pick<
     TCertificateSyncDALFactory,
@@ -1002,19 +1002,14 @@ export const pkiSyncServiceFactory = ({
     });
 
     if (syncOptions || destinationConfig) {
-      // Only a live certificate counts, as when a filter links one: a renewed, revoked or expired certificate the sync
-      // still lists until its copy is deleted is never synced again.
-      const existingCount = (
-        await certificateDAL.findActiveCertificatesByIds(
-          (await certificateSyncDAL.findByPkiSyncId(id)).map((record) => record.certificateId),
-          certificateDAL.primaryNode()
-        )
-      ).length;
-      assertPkiSyncCertificateCapsAllowCount(
-        pkiSync.destination,
-        effectiveSyncOptions,
-        effectiveDestinationConfig,
-        existingCount
+      await assertPkiSyncLinkedCertificatesFitCaps(
+        {
+          id,
+          destination: pkiSync.destination,
+          syncOptions: effectiveSyncOptions,
+          destinationConfig: effectiveDestinationConfig
+        },
+        { certificateSyncDAL, certificateDAL }
       );
       assertFiltersCannotExceedCertificateCap(
         pkiSync.destination,

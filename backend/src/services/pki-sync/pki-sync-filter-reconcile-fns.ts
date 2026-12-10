@@ -14,13 +14,13 @@ import { hasAnyPkiSyncFilter } from "./pki-sync-filter-fns";
 import { assertPkiSyncCanHoldCertificateCount, getPkiSyncUnlinkAssertion } from "./pki-sync-fns";
 import {
   TPkiSyncCertificateDiff,
+  TPkiSyncCertificateKeyDeps,
   TPkiSyncCertificateRef,
   TPkiSyncFilters,
   TPkiSyncRemovalOptions,
   TQueuePkiSyncRemoveCertificatesByIdDTO,
   TQueuePkiSyncSyncCertificatesByIdDTO
 } from "./pki-sync-types";
-import { TWindowsStoreCertificateKeyDeps } from "./windows-certificate-store/windows-certificate-store-pki-sync-fns";
 
 export type TPkiSyncReconcileTarget = {
   id: string;
@@ -117,7 +117,7 @@ export const assertPkiSyncUnlinkAllowed = async (
   pkiSync: TPkiSyncReconcileTarget,
   diff: TPkiSyncCertificateDiff,
   certificateSyncDAL: Pick<TCertificateSyncDALFactory, "findByPkiSyncId" | "primaryNode">,
-  certificateKeyDeps: TWindowsStoreCertificateKeyDeps,
+  certificateKeyDeps: TPkiSyncCertificateKeyDeps,
   removalOptions?: TPkiSyncRemovalOptions
 ) => {
   const assertion = getPkiSyncUnlinkAssertion(pkiSync.destination as PkiSync);

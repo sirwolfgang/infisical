@@ -6,6 +6,7 @@ import { hasAnyPkiSyncFilter } from "./pki-sync-filter-fns";
 import {
   assertFiltersCannotExceedCertificateCap,
   assertPkiSyncCanHoldCertificateCount,
+  assertPkiSyncLinkedCertificatesFitCaps,
   getPkiSyncCertificateCap,
   getPkiSyncProviderCapabilities,
   listPkiSyncOptions,
@@ -411,5 +412,49 @@ describe("listPkiSyncOptions", () => {
   test("lists no unsupported formats outside FIPS mode", () => {
     vi.spyOn(crypto, "isFipsModeEnabled").mockReturnValue(false);
     expect(optionFor(PkiSync.LinuxServer)).not.toHaveProperty("unsupportedExportFormats");
+  });
+});
+
+describe("assertPkiSyncLinkedCertificatesFitCaps (saving a sync's settings)", () => {
+  const PRIMARY = { primary: true };
+  const iisSync = {
+    id: "sync",
+    destination: PkiSync.WindowsCertificateStore,
+    syncOptions: {
+      certificateNameSchema: "{{certificateId}}",
+      iisBindings: [{ siteName: "shop", ipAddress: "*", port: 443, hostname: "", sni: false }]
+    },
+    destinationConfig: {}
+  };
+  const deps = (linked: string[], live: string[]) => {
+    const reads: unknown[] = [];
+    return {
+      reads,
+      certificateSyncDAL: {
+        findByPkiSyncId: async (_id: string, tx?: unknown) => {
+          reads.push(tx);
+          return linked.map((certificateId) => ({ certificateId }));
+        }
+      },
+      certificateDAL: {
+        primaryNode: () => PRIMARY,
+        findActiveCertificatesByIds: async (ids: string[], tx?: unknown) => {
+          reads.push(tx);
+          return ids.filter((id) => live.includes(id)).map((id) => ({ id }));
+        }
+      }
+    } as unknown as Parameters<typeof assertPkiSyncLinkedCertificatesFitCaps>[1] & { reads: unknown[] };
+  };
+
+  test("a renewed, revoked or expired certificate still linked doesn't count against the cap", async () => {
+    const d = deps(["live", "renewed"], ["live"]);
+    await expect(assertPkiSyncLinkedCertificatesFitCaps(iisSync, d)).resolves.toBeUndefined();
+    expect(d.reads).toEqual([PRIMARY, PRIMARY]);
+  });
+
+  test("two live certificates still exceed an IIS sync's cap of one with bindings", async () => {
+    await expect(assertPkiSyncLinkedCertificatesFitCaps(iisSync, deps(["a", "b"], ["a", "b"]))).rejects.toThrow(
+      "holds exactly one certificate"
+    );
   });
 });

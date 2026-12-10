@@ -360,7 +360,7 @@ describe("Windows Server IIS sync run", () => {
         certificateMap: asMap({ shop: { issued: oldCert, certificateId: "c1" } })
       })
     ).rejects.toThrow(
-      "The sync's IIS bindings serve this certificate (https *:443 on site 'shop'), so nothing was removed."
+      "The sync's IIS bindings serve this certificate (https *:443 on site 'shop'), and no other linked certificate can take its place"
     );
     expect(removal.certificateSyncDAL.removeCertificates).not.toHaveBeenCalled();
     expect(removal.pkiSyncDAL.updateById).not.toHaveBeenCalled();
@@ -387,7 +387,7 @@ describe("Windows Server IIS sync run", () => {
         certificateMap: asMap({ shop: { issued: newCert, certificateId: "c2" } })
       })
     ).rejects.toThrow(
-      "The sync's IIS bindings serve this certificate (https *:443 on site 'shop'), so nothing was removed."
+      "The sync's IIS bindings serve this certificate (https *:443 on site 'shop'), and no other linked certificate can take its place"
     );
     expect(removal.certificateSyncDAL.removeCertificates).not.toHaveBeenCalled();
     expect(executeWinRMGatewayOperation).not.toHaveBeenCalled();
@@ -407,7 +407,7 @@ describe("Windows Server IIS sync run", () => {
         certificateMap: asMap({ shop: { issued: oldCert, certificateId: "c1" } })
       })
     ).rejects.toThrow(
-      "The sync's IIS bindings serve this certificate (https *:443 on site 'shop'), so nothing was removed."
+      "The sync's IIS bindings serve this certificate (https *:443 on site 'shop'), and no other linked certificate can take its place"
     );
     expect(removal.certificateSyncDAL.removeCertificates).not.toHaveBeenCalled();
   });

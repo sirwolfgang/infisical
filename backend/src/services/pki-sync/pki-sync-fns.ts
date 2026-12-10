@@ -83,6 +83,7 @@ import { getPostSyncCommand } from "./pki-sync-post-sync-command-fns";
 import {
   TCertificateMap,
   THealthCheckTarget,
+  TPkiSyncCertificateKeyDeps,
   TPkiSyncFilters,
   TPkiSyncRemovalOptions,
   TPkiSyncSyncResult,
@@ -98,7 +99,6 @@ import {
   ONE_CERTIFICATE_WITH_BINDINGS_MESSAGE,
   runWindowsCertificateStoreHealthCheck,
   testWindowsCertificateStoreReachability,
-  TWindowsStoreCertificateKeyDeps,
   windowsCertificateStorePkiSyncFactory
 } from "./windows-certificate-store/windows-certificate-store-pki-sync-fns";
 import { WINDOWS_SERVER_PKI_SYNC_LIST_OPTION } from "./windows-server/windows-server-pki-sync-constants";
@@ -171,7 +171,7 @@ type TPkiSyncUnlinkAssertion = (args: {
   remainingCertificateIds: string[];
   unlinkedAtDestinationCount: number;
   removalOptions?: TPkiSyncRemovalOptions;
-  certificateKeyDeps: TWindowsStoreCertificateKeyDeps;
+  certificateKeyDeps: TPkiSyncCertificateKeyDeps;
 }) => void | Promise<void>;
 
 const PKI_SYNC_UNLINK_ASSERTIONS: Partial<Record<PkiSync, TPkiSyncUnlinkAssertion>> = {
@@ -367,8 +367,8 @@ export const PkiSyncFns = {
     dependencies: {
       appConnectionDAL: Pick<TAppConnectionDALFactory, "findById" | "updateById" | "update">;
       kmsDataKeyService: TKmsDataKeyService;
-      certificateSecretDAL: TWindowsStoreCertificateKeyDeps["certificateSecretDAL"];
-      kmsKeyService: TWindowsStoreCertificateKeyDeps["kmsKeyService"];
+      certificateSecretDAL: TPkiSyncCertificateKeyDeps["certificateSecretDAL"];
+      kmsKeyService: TPkiSyncCertificateKeyDeps["kmsKeyService"];
       certificateDAL: TCertificateDALFactory;
       certificateSyncDAL: TCertificateSyncDALFactory;
       pkiSyncDAL: Pick<
@@ -695,8 +695,8 @@ export const PkiSyncFns = {
     dependencies: {
       appConnectionDAL: Pick<TAppConnectionDALFactory, "findById" | "updateById" | "update">;
       kmsDataKeyService: TKmsDataKeyService;
-      certificateSecretDAL: TWindowsStoreCertificateKeyDeps["certificateSecretDAL"];
-      kmsKeyService: TWindowsStoreCertificateKeyDeps["kmsKeyService"];
+      certificateSecretDAL: TPkiSyncCertificateKeyDeps["certificateSecretDAL"];
+      kmsKeyService: TPkiSyncCertificateKeyDeps["kmsKeyService"];
       certificateSyncDAL: TCertificateSyncDALFactory;
       certificateDAL: TCertificateDALFactory;
       certificateMap: TCertificateMap;
@@ -1038,6 +1038,37 @@ export const assertPkiSyncCertificateCapsAllowCount = (
   );
 
   if (exceeded) throw new BadRequestError({ message: exceeded.reason(resultingCertificateCount) });
+};
+
+// Only a live certificate counts, as when a filter links one: a renewed, revoked or expired certificate the sync still
+// lists until its copy is deleted is never synced again.
+export const assertPkiSyncLinkedCertificatesFitCaps = async (
+  pkiSync: {
+    id: string;
+    destination: PkiSync;
+    syncOptions: Record<string, unknown> | undefined;
+    destinationConfig: Record<string, unknown> | undefined;
+  },
+  {
+    certificateSyncDAL,
+    certificateDAL
+  }: {
+    certificateSyncDAL: Pick<TCertificateSyncDALFactory, "findByPkiSyncId">;
+    certificateDAL: Pick<TCertificateDALFactory, "findActiveCertificatesByIds" | "primaryNode">;
+  }
+) => {
+  const primary = certificateDAL.primaryNode();
+  const links = await certificateSyncDAL.findByPkiSyncId(pkiSync.id, primary);
+  const live = await certificateDAL.findActiveCertificatesByIds(
+    links.map((link) => link.certificateId),
+    primary
+  );
+  assertPkiSyncCertificateCapsAllowCount(
+    pkiSync.destination,
+    pkiSync.syncOptions,
+    pkiSync.destinationConfig,
+    live.length
+  );
 };
 
 export const assertPkiSyncCanHoldCertificateCount = (
