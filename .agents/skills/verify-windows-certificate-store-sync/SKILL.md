@@ -11,6 +11,7 @@ The sync remembers what it put on a Windows server in `pki_syncs.destinationStat
 2. **Every account the sync gave Read on a private key still in the store is in `keyAccess`.** If one drops out, that account keeps reading the key after an admin takes it out of the settings, and nothing takes it back.
 3. **A certificate IIS set that the sync replaced on a binding is back on that binding, or named as the binding's `previous` in `bindings`.** If it drops out, taking the binding out of the sync leaves the site on the sync's certificate, or with none, and its own certificate is never put back.
 4. **A site the sync never managed keeps HTTPS.** Releasing a binding never clears an HTTP.sys entry another IIS site still uses.
+5. **A binding taken out of the sync stops serving the sync's certificate when the sync knows its entry was empty.** If the release leaves it, the site keeps serving a certificate nobody renews, and the copy can never be deleted because a binding still uses it. An entry whose first run never reported back is exempt: the sync can't know what it held, so it leaves it.
 
 Ordinary tests check the orders someone thought of. This check runs the real `syncCertificates` and `removeCertificates` through every order of events up to a bound.
 
@@ -22,19 +23,19 @@ Ordinary tests check the orders someone thought of. This check runs the real `sy
 - applies every enabled entry of `ACTIONS`, to every state reached, `DEPTH` steps deep (6 by default), skipping states it has seen;
 - checks every entry of `INVARIANTS` after each step.
 
-The actions are: a sync (clean, or with one fault), removing a certificate from the sync (clean, or with one fault), renewing `a` as `b`, revoking `a`, adding a second certificate `c`, adding `e` (an ECDSA certificate the sync can never install), switching between three IIS binding settings, switching key access between none and one account, and turning on **Remove certificates**. The faults are: an install that stops on an unknown account after the import (it reports its result, with no key access given), an install whose binding swap fails after key access was given (it reports its result and the accounts it gave Read), an install or cleanup whose result is lost after it ran on the server, and a store that refuses a delete. A reported failure reaches the code as a non-zero exit with the result on stdout, as the install script's `finally` block writes it.
+The actions are: a sync (clean, or with one fault), removing a certificate from the sync (clean, or with one fault), renewing `a` as `b`, revoking `a`, adding a second certificate `c`, adding `e` (an ECDSA certificate the sync can never install), switching between four IIS binding settings (option 3 lists Shop's binding and Blog's own binding together on Blog's `*:443` entry), switching key access between none and one account, and turning on **Remove certificates**. The faults are: an install that stops on an unknown account after the import (it reports its result, with no key access given), an install whose binding swap fails after key access was given (it reports its result and the accounts it gave Read), an install or cleanup whose result is lost after it ran on the server, and a store that refuses a delete. A reported failure reaches the code as a non-zero exit with the result on stdout, as the install script's `finally` block writes it.
 
-Only the Windows side is simulated: `simulateInstall` and `simulateRemove` stand in for `INSTALL_STEPS` and `REMOVE_STEPS` in `windows-certificate-store-pki-sync-script.ts`. The database is three in-memory tables behind the same DAL calls the code makes. `TWorld.displaced` lists the HTTP.sys entries on which a run that reported back replaced a certificate the sync didn't install; invariant 3 reads it.
+Only the Windows side is simulated: `simulateInstall` and `simulateRemove` stand in for `INSTALL_STEPS` and `REMOVE_STEPS` in `windows-certificate-store-pki-sync-script.ts`. The database is three in-memory tables behind the same DAL calls the code makes. `TWorld.displaced` lists the HTTP.sys entries on which a run that reported back replaced a certificate the sync didn't install; invariant 3 reads it. `TWorld.wasEmpty` lists the entries that held nothing before a run that reported back; invariant 5 reads it.
 
 ## Run it
 
-Quick, on the host (about 3 seconds):
+Quick, on the host (about 6 seconds):
 
 ```bash
 cd backend && npx vitest run -c vitest.unit.config.mts src/services/pki-sync/windows-certificate-store/windows-certificate-store-pki-sync-record.verify.test.ts
 ```
 
-Deeper, for a change to the covered code (about 40 seconds, 106,805 states at the sync commit; it needs more than the default heap):
+Deeper, for a change to the covered code (about 140 seconds, 166,237 states at the sync commit; it needs more than the default heap):
 
 ```bash
 cd backend && NODE_OPTIONS=--max-old-space-size=8192 STORE_SYNC_VERIFY_DEPTH=8 npx vitest run -c vitest.unit.config.mts src/services/pki-sync/windows-certificate-store/windows-certificate-store-pki-sync-record.verify.test.ts
@@ -42,7 +43,7 @@ cd backend && NODE_OPTIONS=--max-old-space-size=8192 STORE_SYNC_VERIFY_DEPTH=8 n
 
 In the image CI uses: `make test-api-unit SPEC=windows-certificate-store-pki-sync-record` from the repository root. The file matches `src/**/*.test.ts`, so it also runs at depth 6 in every unit run.
 
-A pass prints `... states explored to depth N` (18,285 at depth 6 at the sync commit). If that number is 1 or tiny, the explorer is not exploring: treat it as a failure of the check.
+A pass prints `... states explored to depth N` (25,305 at depth 6 at the sync commit). If that number is 1 or tiny, the explorer is not exploring: treat it as a failure of the check.
 
 ## Read a failure
 
@@ -80,9 +81,9 @@ Coverage record. Each row is what the check exercises or assumes.
 | `isActive` | `findActiveCertificatesByIds` in `services/certificate/certificate-dal.ts` |
 | One action is one indivisible step | `PkiSyncLock(syncId)` in `pki-sync-queue.ts`, which lets one job run per sync |
 
-**Sync commit: `bd02afce8a57cfbc3ecd253369e402d291e9e7bc`.** The check was last confirmed to describe the code at this commit.
+**Sync commit: `824b3d013d676a3c535255bfd600bd131e89fccc`.** The check was last confirmed to describe the code at this commit.
 
-Before relying on a pass, run `git diff bd02afce8a57cfbc3ecd253369e402d291e9e7bc -- backend/src/services/pki-sync/windows-certificate-store backend/src/services/pki-sync/pki-sync-certificate-map-fns.ts backend/src/services/pki-sync/pki-sync-utils.ts backend/src/services/pki-sync/pki-sync-queue.ts`. If a row's code changed, reread it against the check and update the check where they differ. Move the sync commit forward only after that, and only to a commit you checked.
+Before relying on a pass, run `git diff 824b3d013d676a3c535255bfd600bd131e89fccc -- backend/src/services/pki-sync/windows-certificate-store backend/src/services/pki-sync/pki-sync-certificate-map-fns.ts backend/src/services/pki-sync/pki-sync-utils.ts backend/src/services/pki-sync/pki-sync-queue.ts`. If a row's code changed, reread it against the check and update the check where they differ. Move the sync commit forward only after that, and only to a commit you checked.
 
 When you change the check, prove it can still fail: apply one of these to `windows-certificate-store-pki-sync-fns.ts`, see the named invariant fail, then `git checkout` the file.
 
@@ -92,11 +93,15 @@ When you change the check, prove it can still fail: apply one of these to `windo
 - In `syncCertificates`'s catch, change `(report ? report.grantedKeyAccess : accounts).forEach` to `([] as string[]).forEach`: invariant 2 fails after `set key access accounts to option 1; sync (swapRefused)`.
 - In `recordConfiguredBindings`, change `...(replaced ? { previous: replaced } : {})` to `...({})`: invariant 3 fails after `set IIS bindings to option 1; sync`.
 - In `buildStoreRemoveScript` (`windows-certificate-store-pki-sync-script.ts`), change `previous: binding.previous ?? null` to `previous: null`: invariant 3 fails after `set IIS bindings to option 1; sync; set IIS bindings to option 0; sync`.
+- In `recordConfiguredBindings`, change the `emptyBefore` line to `const emptyBefore = false;`: invariant 5 fails after `set IIS bindings to option 2; sync; set IIS bindings to option 0; sync`.
+- In `recordConfiguredBindings`, change the `emptyBefore` line to `const emptyBefore = true;`: invariant 4 fails after `set IIS bindings to option 3; sync (installLost); sync; set IIS bindings to option 0; sync`.
+
+`simulateRemove` mirrors the release loop in `REMOVE_STEPS`, which acts once per HTTP.sys entry. Releasing per binding in it (take `previous` only from the last binding released) fails invariant 3 after `set IIS bindings to option 1; sync; set IIS bindings to option 3; sync; set IIS bindings to option 0; sync`. When you change that loop in the script, change `simulateRemove` the same way.
 
 ## What a pass does not cover
 
 - The PowerShell itself. That a certificate a binding serves is never deleted, that a failed swap is rolled back, and that the `.pfx` password file is removed are properties of the script, checked only on a real Windows server.
-- Orders longer than the depth, more than four certificates, more than one store, two bindings in one setting, and shared HTTP.sys entries other than Blog's.
+- Orders longer than the depth, more than four certificates, more than one store, more than two bindings in one setting, and shared HTTP.sys entries other than Blog's.
 - A certificate another program set (not IIS), which the preflight refuses; another sync listing the same binding; and settings too long for one command. The unit tests and the live check cover these.
 - Whether a certificate that can never install stops cleanup of the others. Keeping or deleting a copy changes no record entry, so the check passes with `keepReplacedCopies` removed; the unit tests and the live check cover it.
 - An admin changing IIS, the store or key permissions by hand between runs.

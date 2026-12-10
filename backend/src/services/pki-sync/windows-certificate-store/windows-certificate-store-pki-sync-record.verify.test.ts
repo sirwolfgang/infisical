@@ -79,6 +79,8 @@ type TWorld = {
   // HTTP.sys entries on which a run that reported back replaced a certificate this sync didn't install, and has not
   // put it back.
   displaced: string[];
+  // HTTP.sys entries that held no certificate before a run that reported back put the sync's certificate on them.
+  wasEmpty: string[];
 };
 
 const initialWorld = (): TWorld => ({
@@ -95,7 +97,8 @@ const initialWorld = (): TWorld => ({
   accountSet: 0,
   canRemove: false,
   server: { store: {}, ssl: { [SHARED_KEY]: FOREIGN }, web: ["blog|*:443:|0"] },
-  displaced: []
+  displaced: [],
+  wasEmpty: []
 });
 
 const sslKey = (b: TBinding) =>
@@ -161,6 +164,7 @@ const simulateInstall = (world: TWorld, input: TInstallInput, fault: TFault) => 
   const emptyBindings: number[] = [];
   const replacedForeign: { index: number; thumbprint: string; store: string }[] = [];
   const displaced: string[] = [];
+  const emptied: string[] = [];
   const before = Object.fromEntries(input.bindings.map((b) => [sslKey(b), server.ssl[sslKey(b)]]));
   input.bindings.forEach((b, i) => {
     const created = !server.web.includes(webKey(b));
@@ -171,6 +175,7 @@ const simulateInstall = (world: TWorld, input: TInstallInput, fault: TFault) => 
     const was = before[sslKey(b)];
     if (!was) {
       emptyBindings.push(i);
+      emptied.push(sslKey(b));
       if (!created) unboundBindings.push(i);
     } else if (was !== thumb && !input.managed.includes(was)) {
       replacedForeign.push({ index: i, thumbprint: was, store: "My" });
@@ -184,6 +189,7 @@ const simulateInstall = (world: TWorld, input: TInstallInput, fault: TFault) => 
   });
   if (fault === "installLost") throw new Error("The Gateway stopped the command after 90 seconds.");
   world.displaced = [...new Set([...world.displaced, ...displaced])];
+  world.wasEmpty = [...new Set([...world.wasEmpty, ...emptied])];
   return {
     thumbprint: thumb,
     imported: true,
@@ -230,7 +236,10 @@ const simulateRemove = (world: TWorld, input: TRemoveInput, fault: TFault) => {
         if (previous) {
           server.ssl[key] = previous.thumbprint;
           world.displaced = world.displaced.filter((entry) => entry !== key);
-        } else if (server.ssl[key] && !usedElsewhere.has(key) && emptyOf.has(key)) delete server.ssl[key];
+        } else if (server.ssl[key] && !usedElsewhere.has(key) && emptyOf.has(key)) {
+          delete server.ssl[key];
+          world.wasEmpty = world.wasEmpty.filter((entry) => entry !== key);
+        }
       }
       if (b.created) server.web = server.web.filter((entry) => entry !== webKey(b));
     }
@@ -522,6 +531,16 @@ describe("Windows Certificate Store sync record, every order of events", () => {
     {
       name: "a site the sync never managed keeps HTTPS",
       broken: (w) => (w.server.ssl[SHARED_KEY] ? undefined : `Blog's binding on ${SHARED_KEY} serves nothing`)
+    },
+    {
+      name: "a binding taken out of the sync stops serving its certificate, when the sync knows its entry was empty",
+      broken: (w) => {
+        const kept = new Set(recordOf(w).bindings.map((b) => sslKey(b)));
+        const stuck = w.wasEmpty.filter((key) => !kept.has(key) && w.server.ssl[key] && w.server.ssl[key] !== FOREIGN);
+        return stuck.length
+          ? `${stuck.join(", ")} still serves ${stuck.map((key) => nameOf(w.server.ssl[key])).join(", ")}`
+          : undefined;
+      }
     }
   ];
 
