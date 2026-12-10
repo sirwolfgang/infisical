@@ -129,10 +129,11 @@ type TRemoveInput = {
   managed: string[];
 };
 
+const reached = { bindingInstalls: 0, bindingReleases: 0 };
+
 // INSTALL_STEPS in windows-certificate-store-pki-sync-script.ts, reduced to what the record depends on. Every
 // certificate on the server that the sync didn't install was set by IIS, so the preflight never refuses one; a
 // certificate another program set is refused before anything changes and is checked only on a real server.
-const reached = { bindingInstalls: 0, bindingReleases: 0 };
 
 const simulateInstall = (world: TWorld, input: TInstallInput, fault: TFault) => {
   const { server } = world;

@@ -577,7 +577,10 @@ export const windowsCertificateStorePkiSyncFactory = ({
           }).then(
             (credentials) => (credentials as { host?: string }).host,
             (error: unknown) => {
-              logger.warn(error, `Could not read the connection of Windows Server IIS sync [syncId=${sync.id}]`);
+              logger.warn(
+                error,
+                `Could not read the connection of Windows Server IIS sync [syncId=${sync.id}] [connectionId=${cacheKey}]`
+              );
               return undefined;
             }
           )
