@@ -339,7 +339,7 @@ describe("Windows Certificate Store sync record, every order of events", () => {
     pkiSyncDAL: {
       primaryNode: () => primary,
       // No other sync lists a binding on this server.
-      find: async () => [],
+      findByDestinationAndOrgId: async () => [],
       findById: async () => ({ id: "sync", destinationState: ctx.world.record, removeStatus: ctx.world.removeStatus }),
       updateById: async (_id: string, patch: { destinationState?: string; removeStatus?: string }) => {
         if (typeof patch.destinationState === "string") ctx.world.record = JSON.parse(patch.destinationState);

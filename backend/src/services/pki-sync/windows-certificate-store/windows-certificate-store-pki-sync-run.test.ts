@@ -82,6 +82,7 @@ const harness = ({
   installExit,
   accounts = [],
   otherSyncs = [],
+  active = [],
   canRemoveCertificates = false
 }: {
   bindings: (typeof shop)[];
@@ -94,8 +95,16 @@ const harness = ({
   // An install script that exits with an error, and what it printed before it did.
   installExit?: { stderr: string; report?: Record<string, unknown> };
   accounts?: string[];
-  // Other Windows Server IIS syncs on the same connection.
-  otherSyncs?: Array<{ id: string; name: string; destinationConfig: unknown; syncOptions: unknown }>;
+  // Other Windows Server IIS syncs in the organization, on any connection.
+  otherSyncs?: Array<{
+    id: string;
+    name: string;
+    destinationConfig: unknown;
+    syncOptions: unknown;
+    connection: { app: string; orgId: string; encryptedCredentials?: Buffer };
+  }>;
+  // Certificates that are active and not renewed.
+  active?: string[];
   canRemoveCertificates?: boolean;
 }) => {
   const syncRow: Record<string, unknown> = {
@@ -147,13 +156,21 @@ const harness = ({
   };
   const certificateDAL = {
     primaryNode: () => PRIMARY,
-    findActiveCertificatesByIds: vi.fn(async () => []),
+    findActiveCertificatesByIds: vi.fn(async (ids: string[]) =>
+      ids.filter((id) => active.includes(id)).map((id) => ({ id }))
+    ),
     find: vi.fn(async () => renewed.map((id) => ({ id, renewedByCertificateId: "replacement" })))
   };
   const pkiSyncDAL = {
     primaryNode: () => PRIMARY,
-    find: vi.fn(async () => [
-      { id: "sync", name: "this", destinationConfig: { host: "web-01" }, syncOptions: {} },
+    findByDestinationAndOrgId: vi.fn(async () => [
+      {
+        id: "sync",
+        name: "this",
+        destinationConfig: {},
+        syncOptions: { iisBindings: bindings },
+        connection: { app: "winrm", orgId: "org", encryptedCredentials: Buffer.from('{"host":"web-01"}') }
+      },
       ...otherSyncs
     ]),
     findById: vi.fn(async () => syncRow),
@@ -168,13 +185,20 @@ const harness = ({
     certificateDAL,
     pkiSyncDAL,
     gatewayV2Service: { getGatewayById: vi.fn(async () => ({ name: "gateway" })) },
-    keyStore: {}
+    keyStore: {},
+    // Connection credentials are stored as plain JSON in these tests.
+    kmsDataKeyService: {
+      createCipherPairWithDataKey: vi.fn(async () => ({
+        decryptor: ({ cipherTextBlob }: { cipherTextBlob: Buffer }) => cipherTextBlob
+      }))
+    }
   } as unknown as Parameters<typeof windowsCertificateStorePkiSyncFactory>[0]);
 
   const pkiSync = {
     id: "sync",
     connectionId: "connection",
-    destinationConfig: { store: "My", host: "web-01" },
+    connection: { app: "winrm", orgId: "org", credentials: { host: "web-01" } },
+    destinationConfig: { store: "My" },
     syncOptions: {
       iisBindings: bindings,
       canRemoveCertificates,
@@ -320,6 +344,32 @@ describe("Windows Server IIS sync run", () => {
     expect(executeWinRMGatewayOperation).not.toHaveBeenCalled();
   });
 
+  test("removing the certificate the bindings serve is refused while the only other linked one was renewed", async () => {
+    // c1 was renewed to c2, and Windows refused to delete c1's copy, so c1 is still linked.
+    const rows = [
+      { id: "row-1", certificateId: "c1", externalIdentifier: oldCert.thumbprint },
+      { id: "row-2", certificateId: "c2", externalIdentifier: newCert.thumbprint }
+    ];
+    const record = {
+      installed: [
+        { thumbprint: oldCert.thumbprint, store: "My", certificateId: "c1" },
+        { thumbprint: newCert.thumbprint, store: "My", certificateId: "c2" }
+      ],
+      bindings: []
+    };
+
+    const removal = harness({ bindings: [shop], rows, record, active: ["c2"] });
+    await expect(
+      removal.factory.removeCertificates(removal.pkiSync, ["shop"], {
+        certificateMap: asMap({ shop: { issued: newCert, certificateId: "c2" } })
+      })
+    ).rejects.toThrow(
+      "The sync's IIS bindings serve this certificate (https *:443 on site 'shop'), so nothing was removed."
+    );
+    expect(removal.certificateSyncDAL.removeCertificates).not.toHaveBeenCalled();
+    expect(executeWinRMGatewayOperation).not.toHaveBeenCalled();
+  });
+
   test("removing a linked certificate that never reached the server goes ahead on a sync with bindings", async () => {
     const rows = [{ id: "row-1", certificateId: "c1" }];
     const removal = harness({ bindings: [shop], rows, record: { installed: [], bindings: [] } });
@@ -336,7 +386,7 @@ describe("Windows Server IIS sync run", () => {
     ];
     const record = { installed: [{ thumbprint: oldCert.thumbprint, store: "My", certificateId: "c1" }], bindings: [] };
 
-    const removal = harness({ bindings: [shop], rows, record, removeResult: { deleted: [0] } });
+    const removal = harness({ bindings: [shop], rows, record, removeResult: { deleted: [0] }, active: ["c1", "c2"] });
     await removal.factory.removeCertificates(removal.pkiSync, ["shop"], {
       certificateMap: asMap({ shop: { issued: oldCert, certificateId: "c1" } })
     });
@@ -709,12 +759,14 @@ describe("Windows Server IIS sync run", () => {
     expect(remove.release[0].previous).toEqual(foreign);
   });
 
-  test("a binding another sync on the same server also lists is refused before anything is sent", async () => {
+  test("a binding another sync on the same server also lists is refused, on any connection, without naming that sync", async () => {
+    // Another connection, in another application, that reaches the server named here.
     const otherSync = (host: string) => ({
       id: "other",
       name: "legacy-shop",
-      destinationConfig: { host },
-      syncOptions: { iisBindings: [{ ...shop, siteName: "blog", hostname: "blog.example.com" }] }
+      destinationConfig: {},
+      syncOptions: { iisBindings: [{ ...shop, siteName: "blog", hostname: "blog.example.com" }] },
+      connection: { app: "winrm", orgId: "org", encryptedCredentials: Buffer.from(JSON.stringify({ host })) }
     });
     const clash = harness({
       bindings: [shop],
@@ -725,8 +777,9 @@ describe("Windows Server IIS sync run", () => {
     await expect(
       clash.factory.syncCertificates(clash.pkiSync, asMap({ shop: { issued: oldCert, certificateId: "c1" } }))
     ).rejects.toThrow(
-      "Binding https *:443 on site 'shop' uses the same SSL certificate entry as a binding of sync 'legacy-shop'"
+      "Binding https *:443 on site 'shop' uses the same SSL certificate entry as a binding of another sync on this server"
     );
+    expect(clash.pkiSyncDAL.findByDestinationAndOrgId).toHaveBeenCalledWith("windows-certificate-store", "org");
     expect(executeWinRMGatewayOperation).not.toHaveBeenCalled();
 
     const elsewhere = harness({
@@ -740,5 +793,36 @@ describe("Windows Server IIS sync run", () => {
       asMap({ shop: { issued: oldCert, certificateId: "c1" } })
     );
     expect(result.uploaded).toBe(1);
+
+    // A sync on an LDAP connection names its server itself.
+    const ldap = harness({
+      bindings: [shop],
+      rows: [{ id: "row-1", certificateId: "c1" }],
+      record: { installed: [], bindings: [] },
+      otherSyncs: [
+        { ...otherSync("unused"), destinationConfig: { host: "Web-01" }, connection: { app: "ldap", orgId: "org" } }
+      ]
+    });
+    await expect(
+      ldap.factory.syncCertificates(ldap.pkiSync, asMap({ shop: { issued: oldCert, certificateId: "c1" } }))
+    ).rejects.toThrow("uses the same SSL certificate entry as a binding of another sync on this server");
+
+    // A connection that can't be read is treated as another server, so it never blocks this sync.
+    const unreadable = harness({
+      bindings: [shop],
+      rows: [{ id: "row-1", certificateId: "c1" }],
+      record: { installed: [], bindings: [] },
+      otherSyncs: [
+        {
+          ...otherSync("web-01"),
+          connection: { app: "winrm", orgId: "org", encryptedCredentials: Buffer.from("not json") }
+        }
+      ]
+    });
+    const unblocked = await unreadable.factory.syncCertificates(
+      unreadable.pkiSync,
+      asMap({ shop: { issued: oldCert, certificateId: "c1" } })
+    );
+    expect(unblocked.uploaded).toBe(1);
   });
 });

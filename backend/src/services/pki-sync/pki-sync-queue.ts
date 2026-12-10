@@ -87,7 +87,14 @@ type TPkiSyncQueueFactoryDep = {
   >;
   pkiSyncDAL: Pick<
     TPkiSyncDALFactory,
-    "findById" | "find" | "updateById" | "deleteById" | "update" | "findFailureNotificationRecipients" | "primaryNode"
+    | "findById"
+    | "find"
+    | "findByDestinationAndOrgId"
+    | "updateById"
+    | "deleteById"
+    | "update"
+    | "findFailureNotificationRecipients"
+    | "primaryNode"
   >;
   auditLogService: Pick<TAuditLogServiceFactory, "createAuditLog">;
   inAppNotificationService: Pick<TInAppNotificationService, "createUserNotifications">;

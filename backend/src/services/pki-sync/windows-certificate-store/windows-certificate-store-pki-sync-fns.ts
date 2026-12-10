@@ -1,6 +1,7 @@
 /* eslint-disable no-await-in-loop */
 import RE2 from "re2";
 
+import { TKmsDataKeyService } from "@app/domains/platform/kms-core/ce/module";
 import { TGatewayPoolServiceFactory } from "@app/ee/services/gateway-pool/gateway-pool-service";
 import { TGatewayV2ServiceFactory } from "@app/ee/services/gateway-v2/gateway-v2-service";
 import { TKeyStoreFactory } from "@app/keystore/keystore";
@@ -8,6 +9,8 @@ import { crypto } from "@app/lib/crypto/cryptography";
 import { BadRequestError } from "@app/lib/errors";
 import { WinRmRpcEndpoint, WinRmRunCommandResult } from "@app/lib/gateway-v2/winrm-rpc";
 import { logger } from "@app/lib/logger";
+import { AppConnection } from "@app/services/app-connection/app-connection-enums";
+import { decryptAppConnectionCredentials } from "@app/services/app-connection/app-connection-fns";
 import { executeWinRMGatewayOperation } from "@app/services/app-connection/winrm";
 import { TCertificateSyncDALFactory } from "@app/services/certificate-sync/certificate-sync-dal";
 import { TCertificateDALFactory } from "@app/services/certificate/certificate-dal";
@@ -72,10 +75,11 @@ type TWindowsCertificateStorePkiSyncFactoryDeps = {
     | "primaryNode"
   >;
   certificateDAL: Pick<TCertificateDALFactory, "findActiveCertificatesByIds" | "find" | "primaryNode">;
-  pkiSyncDAL: Pick<TPkiSyncDALFactory, "find" | "findById" | "updateById" | "primaryNode">;
+  pkiSyncDAL: Pick<TPkiSyncDALFactory, "findByDestinationAndOrgId" | "findById" | "updateById" | "primaryNode">;
   gatewayV2Service: Pick<TGatewayV2ServiceFactory, "getPlatformConnectionDetailsByGatewayId" | "getGatewayById">;
   gatewayPoolService?: Pick<TGatewayPoolServiceFactory, "resolveEffectiveGatewayId">;
   keyStore: Pick<TKeyStoreFactory, "getItem" | "setItemWithExpiry">;
+  kmsDataKeyService: TKmsDataKeyService;
 };
 
 type TGatewayDeps = TGatewayServices;
@@ -447,7 +451,8 @@ export const windowsCertificateStorePkiSyncFactory = ({
   pkiSyncDAL,
   gatewayV2Service,
   gatewayPoolService,
-  keyStore
+  keyStore,
+  kmsDataKeyService
 }: TWindowsCertificateStorePkiSyncFactoryDeps) => {
   const gatewayDeps = { gatewayV2Service, gatewayPoolService, keyStore };
 
@@ -474,6 +479,38 @@ export const windowsCertificateStorePkiSyncFactory = ({
     ...new Set(installed.map((entry) => entry.thumbprint.toUpperCase()))
   ];
 
+  // The server a sync reaches: a WinRM connection names it, and a sync on an LDAP connection names it itself. Another
+  // sync's connection credentials are still encrypted; one that can't be read is treated as another server.
+  const targetHostOf = async (sync: {
+    id: string;
+    destinationConfig: unknown;
+    connection: {
+      app: string;
+      orgId: string;
+      projectId?: string | null;
+      encryptedCredentials?: unknown;
+      credentials?: Record<string, unknown>;
+    };
+  }): Promise<string | undefined> => {
+    if (sync.connection.app !== AppConnection.WinRM) {
+      return (sync.destinationConfig as Partial<TWindowsCertificateStorePkiSyncConfig>)?.host?.toLowerCase();
+    }
+    if (sync.connection.credentials) return String(sync.connection.credentials.host ?? "").toLowerCase() || undefined;
+    if (!Buffer.isBuffer(sync.connection.encryptedCredentials)) return undefined;
+    try {
+      const credentials = (await decryptAppConnectionCredentials({
+        orgId: sync.connection.orgId,
+        encryptedCredentials: sync.connection.encryptedCredentials,
+        kmsDataKeyService,
+        projectId: sync.connection.projectId
+      })) as { host?: string };
+      return credentials.host?.toLowerCase() || undefined;
+    } catch (error) {
+      logger.warn(error, `Could not read the connection of Windows Server IIS sync [syncId=${sync.id}]`);
+      return undefined;
+    }
+  };
+
   const syncCertificates = async (
     pkiSync: TPkiSyncWithCredentials,
     certificateMap: TCertificateMap
@@ -490,17 +527,20 @@ export const windowsCertificateStorePkiSyncFactory = ({
     }
 
     // The sync replaces a certificate it didn't install on its bindings, so two syncs on one HTTP.sys entry would
-    // replace each other's certificate on every run.
+    // replace each other's certificate on every run. Syncs on another connection to the same server count too, so the
+    // server is compared, not the connection. The other sync may be in an application the caller can't see, so the
+    // message doesn't name it. Two names for one server (an IP address and a hostname) still look like two servers.
     if (bindings.length > 0) {
-      const host = (config.host ?? "").toLowerCase();
-      const others = (
-        await pkiSyncDAL.find({ destination: PkiSync.WindowsCertificateStore, connectionId: pkiSync.connectionId })
+      const host = await targetHostOf(pkiSync);
+      const candidates = (
+        await pkiSyncDAL.findByDestinationAndOrgId(PkiSync.WindowsCertificateStore, pkiSync.connection.orgId)
       ).filter(
         (other) =>
           other.id !== pkiSync.id &&
-          ((other.destinationConfig as Partial<TWindowsCertificateStorePkiSyncConfig>)?.host ?? "").toLowerCase() ===
-            host
+          ((other.syncOptions as Partial<TWindowsCertificateStorePkiSyncOptions>)?.iisBindings ?? []).length > 0
       );
+      const candidateHosts = host ? await Promise.all(candidates.map(targetHostOf)) : [];
+      const others = candidates.filter((_, index) => candidateHosts[index] === host);
       for (const other of others) {
         const otherKeys = new Set(
           ((other.syncOptions as Partial<TWindowsCertificateStorePkiSyncOptions>)?.iisBindings ?? []).map(sslEntryKey)
@@ -509,7 +549,7 @@ export const windowsCertificateStorePkiSyncFactory = ({
         if (shared) {
           throw new PkiSyncError({
             shouldRetry: false,
-            message: `Binding ${bindingLabel(shared)} uses the same SSL certificate entry as a binding of sync '${other.name}', so the two syncs would keep replacing each other's certificate. Take the binding out of one of them.`
+            message: `Binding ${bindingLabel(shared)} uses the same SSL certificate entry as a binding of another sync on this server, so the two syncs would keep replacing each other's certificate. Take the binding out of one of them.`
           });
         }
       }
@@ -878,7 +918,12 @@ export const windowsCertificateStorePkiSyncFactory = ({
     // Checked before anything changes: the sync's bindings would keep serving the certificate, so the delete would
     // fail, and an unlinked certificate the bindings still use leaves every later run failing to clean it up.
     const bindings = ((pkiSync.syncOptions ?? {}) as Partial<TWindowsCertificateStorePkiSyncOptions>).iisBindings ?? [];
-    const keepsAnotherCertificate = records.some((record) => !targetIds.has(record.certificateId));
+    // Only a certificate the next sync would install replaces this one. A renewed, revoked or expired one stays linked
+    // until its copy is deleted, but never goes back on the bindings.
+    const otherLinkedIds = records.map((record) => record.certificateId).filter((id) => !targetIds.has(id));
+    const keepsAnotherCertificate =
+      bindings.length > 0 &&
+      (await certificateDAL.findActiveCertificatesByIds(otherLinkedIds, certificateDAL.primaryNode())).length > 0;
     const servesTarget = state.installed.some(
       (entry) => !entry.removalRequested && entry.certificateId && targetIds.has(entry.certificateId)
     );

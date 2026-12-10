@@ -284,6 +284,18 @@ export const pkiSyncDALFactory = (db: TDbClient) => {
     }
   };
 
+  const findByDestinationAndOrgId = async (destination: PkiSync, orgId: string, tx?: Knex) => {
+    try {
+      const pkiSyncs = await basePkiSyncQuery({ filter: { destination }, db, tx }).where(
+        `${TableName.AppConnection}.orgId`,
+        orgId
+      );
+      return pkiSyncs.map(expandPkiSync);
+    } catch (error) {
+      throw new DatabaseError({ error, name: "Find By Destination And Org ID - PKI Sync" });
+    }
+  };
+
   const create = async (data: Parameters<(typeof pkiSyncOrm)["create"]>[0]) => {
     const pkiSync = (await pkiSyncOrm.transaction(async (tx) => {
       const sync = await pkiSyncOrm.create(data, tx);
@@ -457,6 +469,7 @@ export const pkiSyncDALFactory = (db: TDbClient) => {
     findById,
     findOne,
     find,
+    findByDestinationAndOrgId,
     create,
     updateById,
     findFilteredSyncIds,

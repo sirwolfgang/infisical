@@ -366,7 +366,10 @@ export const PkiSyncFns = {
       kmsDataKeyService: TKmsDataKeyService;
       certificateDAL: TCertificateDALFactory;
       certificateSyncDAL: TCertificateSyncDALFactory;
-      pkiSyncDAL: Pick<TPkiSyncDALFactory, "find" | "findById" | "updateById" | "primaryNode">;
+      pkiSyncDAL: Pick<
+        TPkiSyncDALFactory,
+        "find" | "findByDestinationAndOrgId" | "findById" | "updateById" | "primaryNode"
+      >;
       gatewayV2Service?: Pick<TGatewayV2ServiceFactory, "getPlatformConnectionDetailsByGatewayId" | "getGatewayById">;
       gatewayPoolService?: Pick<TGatewayPoolServiceFactory, "resolveEffectiveGatewayId">;
       keyStore: Pick<TKeyStoreFactory, "getItem" | "setItemWithExpiry">;
@@ -522,7 +525,8 @@ export const PkiSyncFns = {
           pkiSyncDAL: dependencies.pkiSyncDAL,
           gatewayV2Service: dependencies.gatewayV2Service,
           gatewayPoolService: dependencies.gatewayPoolService,
-          keyStore: dependencies.keyStore
+          keyStore: dependencies.keyStore,
+          kmsDataKeyService: dependencies.kmsDataKeyService
         }).syncCertificates(pkiSync, certificateMap);
       }
       case PkiSync.NutanixPrismCentral: {
@@ -688,7 +692,10 @@ export const PkiSyncFns = {
       certificateDAL: TCertificateDALFactory;
       certificateMap: TCertificateMap;
       removalOptions?: TPkiSyncRemovalOptions;
-      pkiSyncDAL: Pick<TPkiSyncDALFactory, "find" | "findById" | "updateById" | "primaryNode">;
+      pkiSyncDAL: Pick<
+        TPkiSyncDALFactory,
+        "find" | "findByDestinationAndOrgId" | "findById" | "updateById" | "primaryNode"
+      >;
       gatewayV2Service?: Pick<TGatewayV2ServiceFactory, "getPlatformConnectionDetailsByGatewayId" | "getGatewayById">;
       gatewayPoolService?: Pick<TGatewayPoolServiceFactory, "resolveEffectiveGatewayId">;
       keyStore: Pick<TKeyStoreFactory, "getItem" | "setItemWithExpiry">;
@@ -892,7 +899,8 @@ export const PkiSyncFns = {
           pkiSyncDAL: dependencies.pkiSyncDAL,
           gatewayV2Service: dependencies.gatewayV2Service,
           gatewayPoolService: dependencies.gatewayPoolService,
-          keyStore: dependencies.keyStore
+          keyStore: dependencies.keyStore,
+          kmsDataKeyService: dependencies.kmsDataKeyService
         }).removeCertificates(pkiSync, certificateNames, { certificateMap: dependencies.certificateMap });
         break;
       }
