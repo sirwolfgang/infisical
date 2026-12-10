@@ -431,9 +431,9 @@ describe("assertPkiSyncLinkedCertificatesFitCaps (saving a sync's settings)", ()
     return {
       reads,
       certificateSyncDAL: {
-        findByPkiSyncId: async (_id: string, tx?: unknown) => {
+        findCertificateIdsByPkiSyncId: async (_id: string, tx?: unknown) => {
           reads.push(tx);
-          return linked.map((certificateId) => ({ certificateId }));
+          return linked;
         }
       },
       certificateDAL: {

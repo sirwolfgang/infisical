@@ -204,9 +204,10 @@ const harness = ({
       getProjectCertificateKmsKeyId: vi.fn(async () => "kms")
     },
     certificateSecretDAL: {
-      findOne: vi.fn(async ({ certId }: { certId: string }) =>
-        keys[certId] ? { encryptedPrivateKey: Buffer.from(keys[certId]) } : undefined
-      )
+      findOne: vi.fn(async ({ certId }: { certId: string }) => {
+        if (certId === "unreadable") throw new Error("KMS unavailable");
+        return keys[certId] ? { encryptedPrivateKey: Buffer.from(keys[certId]) } : undefined;
+      })
     },
     kmsKeyService: {
       decryptWithKmsKey: vi.fn(
@@ -360,7 +361,7 @@ describe("Windows Server IIS sync run", () => {
         certificateMap: asMap({ shop: { issued: oldCert, certificateId: "c1" } })
       })
     ).rejects.toThrow(
-      "The sync's IIS bindings serve this certificate (https *:443 on site 'shop'), and no other linked certificate can take its place"
+      "The sync's IIS bindings serve this certificate (https *:443 on site 'shop'), and no other linked certificate is an active, unrenewed RSA certificate"
     );
     expect(removal.certificateSyncDAL.removeCertificates).not.toHaveBeenCalled();
     expect(removal.pkiSyncDAL.updateById).not.toHaveBeenCalled();
@@ -387,29 +388,33 @@ describe("Windows Server IIS sync run", () => {
         certificateMap: asMap({ shop: { issued: newCert, certificateId: "c2" } })
       })
     ).rejects.toThrow(
-      "The sync's IIS bindings serve this certificate (https *:443 on site 'shop'), and no other linked certificate can take its place"
+      "The sync's IIS bindings serve this certificate (https *:443 on site 'shop'), and no other linked certificate is an active, unrenewed RSA certificate"
     );
     expect(removal.certificateSyncDAL.removeCertificates).not.toHaveBeenCalled();
     expect(executeWinRMGatewayOperation).not.toHaveBeenCalled();
   });
 
   test("removing the certificate the bindings serve is refused while the only other linked one can't be imported", async () => {
-    const rows = [
-      { id: "row-1", certificateId: "c1", externalIdentifier: oldCert.thumbprint },
-      { id: "row-2", certificateId: "c2" }
-    ];
     const record = { installed: [{ thumbprint: oldCert.thumbprint, store: "My", certificateId: "c1" }], bindings: [] };
 
-    // c2 is active but Infisical holds no private key for it, as for a certificate issued from an external CSR.
-    const removal = harness({ bindings: [shop], rows, record, active: ["c1", "c2"] });
-    await expect(
-      removal.factory.removeCertificates(removal.pkiSync, ["shop"], {
-        certificateMap: asMap({ shop: { issued: oldCert, certificateId: "c1" } })
-      })
-    ).rejects.toThrow(
-      "The sync's IIS bindings serve this certificate (https *:443 on site 'shop'), and no other linked certificate can take its place"
-    );
-    expect(removal.certificateSyncDAL.removeCertificates).not.toHaveBeenCalled();
+    // The other one is active but Infisical holds no private key for it, as for a certificate issued from an external
+    // CSR, or its key can't be read.
+    for (const other of ["c2", "unreadable"]) {
+      const rows = [
+        { id: "row-1", certificateId: "c1", externalIdentifier: oldCert.thumbprint },
+        { id: "row-2", certificateId: other }
+      ];
+      const removal = harness({ bindings: [shop], rows, record, active: ["c1", other] });
+      // eslint-disable-next-line no-await-in-loop
+      await expect(
+        removal.factory.removeCertificates(removal.pkiSync, ["shop"], {
+          certificateMap: asMap({ shop: { issued: oldCert, certificateId: "c1" } })
+        })
+      ).rejects.toThrow(
+        "The sync's IIS bindings serve this certificate (https *:443 on site 'shop'), and no other linked certificate is an active, unrenewed RSA certificate"
+      );
+      expect(removal.certificateSyncDAL.removeCertificates).not.toHaveBeenCalled();
+    }
   });
 
   test("removing a linked certificate that never reached the server goes ahead on a sync with bindings", async () => {

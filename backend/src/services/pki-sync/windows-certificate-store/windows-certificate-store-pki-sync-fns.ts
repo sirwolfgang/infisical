@@ -6,7 +6,7 @@ import { TGatewayPoolServiceFactory } from "@app/ee/services/gateway-pool/gatewa
 import { TGatewayV2ServiceFactory } from "@app/ee/services/gateway-v2/gateway-v2-service";
 import { TKeyStoreFactory } from "@app/keystore/keystore";
 import { crypto } from "@app/lib/crypto/cryptography";
-import { BadRequestError } from "@app/lib/errors";
+import { BadRequestError, NotFoundError } from "@app/lib/errors";
 import { WinRmRpcEndpoint, WinRmRunCommandResult } from "@app/lib/gateway-v2/winrm-rpc";
 import { logger } from "@app/lib/logger";
 import { AppConnection } from "@app/services/app-connection/app-connection-enums";
@@ -122,8 +122,9 @@ const windowsStoreImportRefusal = (privateKey: string | undefined) => {
   return undefined;
 };
 
-// The certificates among these that a sync would select and could import: active, not renewed, and with an RSA
-// private key in Infisical. A key that can't be read counts as missing, as in a sync run's certificate map.
+// The certificates among these that are active, not renewed, and have an RSA private key Infisical can read. A key
+// that can't be read counts as missing, as in a sync run's certificate map, so a check that needs a replacement fails
+// closed and changes nothing.
 export const findImportableWindowsStoreCertificateIds = async (
   certificateIds: string[],
   { certificateDAL, certificateSecretDAL, kmsDataKeyService, kmsKeyService }: TPkiSyncCertificateKeyDeps
@@ -142,6 +143,7 @@ export const findImportableWindowsStoreCertificateIds = async (
       }).then(
         ({ certPrivateKey }) => certPrivateKey,
         (error: unknown) => {
+          if (error instanceof NotFoundError) return undefined;
           logger.warn(
             { certificateId: certificate.id, error },
             "Windows Server IIS sync: could not read a certificate's private key, so it can't replace another"
@@ -383,7 +385,7 @@ export const assertWindowsCertificateStoreUnlinkKeepsBindingCertificate = async 
 
   throw new BadRequestError({
     message:
-      "This change unlinks the certificate the sync's IIS bindings serve and leaves no certificate the sync can install in its place (an RSA certificate whose private key Infisical holds), so the sync could not remove it from the server while the bindings use it. Take the bindings out of the sync's settings first, or select another certificate for the sync."
+      "This change unlinks the certificate the sync's IIS bindings serve and leaves no active, unrenewed RSA certificate whose private key Infisical can read to put in its place, so the sync could not remove it from the server while the bindings use it. Take the bindings out of the sync's settings first, or select another certificate for the sync."
   });
 };
 
@@ -646,8 +648,8 @@ export const windowsCertificateStorePkiSyncFactory = ({
     }
 
     const failedUploads: Array<{ name: string; error: string }> = [];
-    // Failures that no later run can get past (no private key, an unsupported key type) don't hold back cleanup,
-    // which would otherwise never run again. The copies such a certificate would replace are kept instead.
+    // Failures that a later run usually can't get past (no readable private key, an unsupported key type) don't hold
+    // back cleanup, which would otherwise never run again. The copies such a certificate would replace are kept instead.
     let retryableFailures = 0;
     const keepThumbprints = new Set<string>();
     const failedRemovals: Array<{ name: string; error: string }> = [];
@@ -999,7 +1001,7 @@ export const windowsCertificateStorePkiSyncFactory = ({
         shouldRetry: false,
         message: `The sync's IIS bindings serve this certificate (${labels}${
           bindings.length > 3 ? ` and ${bindings.length - 3} more` : ""
-        }), and no other linked certificate can take its place (only an RSA certificate whose private key Infisical holds can), so nothing was removed. Take the bindings out of the sync's settings and sync, which takes the certificate off them, then remove the certificate.`
+        }), and no other linked certificate is an active, unrenewed RSA certificate whose private key Infisical can read, so nothing was removed. Take the bindings out of the sync's settings and sync, which takes the certificate off them, then remove the certificate.`
       });
     }
 

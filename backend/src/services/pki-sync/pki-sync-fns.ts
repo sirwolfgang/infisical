@@ -1040,8 +1040,13 @@ export const assertPkiSyncCertificateCapsAllowCount = (
   if (exceeded) throw new BadRequestError({ message: exceeded.reason(resultingCertificateCount) });
 };
 
-// Only a live certificate counts, as when a filter links one: a renewed, revoked or expired certificate the sync still
-// lists until its copy is deleted is never synced again.
+// Only a live certificate counts against a sync's certificate cap: a renewed, revoked or expired certificate the sync
+// still lists until its copy is deleted is never synced again.
+export const countLivePkiSyncCertificates = async (
+  certificateIds: string[],
+  certificateDAL: Pick<TCertificateDALFactory, "findActiveCertificatesByIds" | "primaryNode">
+) => (await certificateDAL.findActiveCertificatesByIds(certificateIds, certificateDAL.primaryNode())).length;
+
 export const assertPkiSyncLinkedCertificatesFitCaps = async (
   pkiSync: {
     id: string;
@@ -1053,21 +1058,16 @@ export const assertPkiSyncLinkedCertificatesFitCaps = async (
     certificateSyncDAL,
     certificateDAL
   }: {
-    certificateSyncDAL: Pick<TCertificateSyncDALFactory, "findByPkiSyncId">;
+    certificateSyncDAL: Pick<TCertificateSyncDALFactory, "findCertificateIdsByPkiSyncId">;
     certificateDAL: Pick<TCertificateDALFactory, "findActiveCertificatesByIds" | "primaryNode">;
   }
 ) => {
-  const primary = certificateDAL.primaryNode();
-  const links = await certificateSyncDAL.findByPkiSyncId(pkiSync.id, primary);
-  const live = await certificateDAL.findActiveCertificatesByIds(
-    links.map((link) => link.certificateId),
-    primary
-  );
+  const linkedIds = await certificateSyncDAL.findCertificateIdsByPkiSyncId(pkiSync.id, certificateDAL.primaryNode());
   assertPkiSyncCertificateCapsAllowCount(
     pkiSync.destination,
     pkiSync.syncOptions,
     pkiSync.destinationConfig,
-    live.length
+    await countLivePkiSyncCertificates(linkedIds, certificateDAL)
   );
 };
 
