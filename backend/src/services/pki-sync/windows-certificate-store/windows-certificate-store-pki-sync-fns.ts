@@ -479,36 +479,48 @@ export const windowsCertificateStorePkiSyncFactory = ({
     ...new Set(installed.map((entry) => entry.thumbprint.toUpperCase()))
   ];
 
-  // The server a sync reaches: a WinRM connection names it, and a sync on an LDAP connection names it itself. Another
-  // sync's connection credentials are still encrypted; one that can't be read is treated as another server.
-  const targetHostOf = async (sync: {
-    id: string;
-    destinationConfig: unknown;
-    connection: {
-      app: string;
-      orgId: string;
-      projectId?: string | null;
-      encryptedCredentials?: unknown;
-      credentials?: Record<string, unknown>;
-    };
-  }): Promise<string | undefined> => {
-    if (sync.connection.app !== AppConnection.WinRM) {
-      return (sync.destinationConfig as Partial<TWindowsCertificateStorePkiSyncConfig>)?.host?.toLowerCase();
+  // The server a sync reaches, as the gateway it goes through and the host name: a WinRM connection names the host, and
+  // a sync on an LDAP connection names it itself. Another connection's credentials are still encrypted; one that can't
+  // be read is treated as another server. A server reached under two names, or through a gateway and a pool that holds
+  // it, looks like two servers.
+  const serverOf = async (
+    sync: {
+      id: string;
+      connectionId?: string | null;
+      destinationConfig: unknown;
+      connection: {
+        app: string;
+        orgId: string;
+        projectId?: string | null;
+        gatewayId?: string | null;
+        gatewayPoolId?: string | null;
+        encryptedCredentials?: unknown;
+      };
+    },
+    self: TPkiSyncWithCredentials
+  ): Promise<string | undefined> => {
+    const { connection } = sync;
+    let host: string | undefined;
+    if (connection.app === AppConnection.LDAP) {
+      host = (sync.destinationConfig as Partial<TWindowsCertificateStorePkiSyncConfig>)?.host;
+    } else if (connection.app === AppConnection.WinRM && sync.connectionId === self.connectionId) {
+      host = String(self.connection.credentials.host ?? "");
+    } else if (connection.app === AppConnection.WinRM && Buffer.isBuffer(connection.encryptedCredentials)) {
+      try {
+        host = (
+          (await decryptAppConnectionCredentials({
+            orgId: connection.orgId,
+            encryptedCredentials: connection.encryptedCredentials,
+            kmsDataKeyService,
+            projectId: connection.projectId
+          })) as { host?: string }
+        ).host;
+      } catch (error) {
+        logger.warn(error, `Could not read the connection of Windows Server IIS sync [syncId=${sync.id}]`);
+      }
     }
-    if (sync.connection.credentials) return String(sync.connection.credentials.host ?? "").toLowerCase() || undefined;
-    if (!Buffer.isBuffer(sync.connection.encryptedCredentials)) return undefined;
-    try {
-      const credentials = (await decryptAppConnectionCredentials({
-        orgId: sync.connection.orgId,
-        encryptedCredentials: sync.connection.encryptedCredentials,
-        kmsDataKeyService,
-        projectId: sync.connection.projectId
-      })) as { host?: string };
-      return credentials.host?.toLowerCase() || undefined;
-    } catch (error) {
-      logger.warn(error, `Could not read the connection of Windows Server IIS sync [syncId=${sync.id}]`);
-      return undefined;
-    }
+    if (!host) return undefined;
+    return `${connection.gatewayPoolId ?? connection.gatewayId ?? ""}|${host.toLowerCase()}`;
   };
 
   const syncCertificates = async (
@@ -527,11 +539,11 @@ export const windowsCertificateStorePkiSyncFactory = ({
     }
 
     // The sync replaces a certificate it didn't install on its bindings, so two syncs on one HTTP.sys entry would
-    // replace each other's certificate on every run. Syncs on another connection to the same server count too, so the
-    // server is compared, not the connection. The other sync may be in an application the caller can't see, so the
+    // replace each other's certificate on every run. Syncs in this organization on another connection to the same server
+    // count too, so the server is compared, not the connection. The other sync may be in an application the caller can't see, so the
     // message doesn't name it. Two names for one server (an IP address and a hostname) still look like two servers.
     if (bindings.length > 0) {
-      const host = await targetHostOf(pkiSync);
+      const server = await serverOf(pkiSync, pkiSync);
       const candidates = (
         await pkiSyncDAL.findByDestinationAndOrgId(PkiSync.WindowsCertificateStore, pkiSync.connection.orgId)
       ).filter(
@@ -539,8 +551,10 @@ export const windowsCertificateStorePkiSyncFactory = ({
           other.id !== pkiSync.id &&
           ((other.syncOptions as Partial<TWindowsCertificateStorePkiSyncOptions>)?.iisBindings ?? []).length > 0
       );
-      const candidateHosts = host ? await Promise.all(candidates.map(targetHostOf)) : [];
-      const others = candidates.filter((_, index) => candidateHosts[index] === host);
+      const candidateServers = server
+        ? await Promise.all(candidates.map((candidate) => serverOf(candidate, pkiSync)))
+        : [];
+      const others = server ? candidates.filter((_, index) => candidateServers[index] === server) : [];
       for (const other of others) {
         const otherKeys = new Set(
           ((other.syncOptions as Partial<TWindowsCertificateStorePkiSyncOptions>)?.iisBindings ?? []).map(sslEntryKey)
@@ -918,8 +932,8 @@ export const windowsCertificateStorePkiSyncFactory = ({
     // Checked before anything changes: the sync's bindings would keep serving the certificate, so the delete would
     // fail, and an unlinked certificate the bindings still use leaves every later run failing to clean it up.
     const bindings = ((pkiSync.syncOptions ?? {}) as Partial<TWindowsCertificateStorePkiSyncOptions>).iisBindings ?? [];
-    // Only a certificate the next sync would install replaces this one. A renewed, revoked or expired one stays linked
-    // until its copy is deleted, but never goes back on the bindings.
+    // Only a certificate the sync still selects (active and not renewed) can replace this one. A renewed, revoked or
+    // expired one stays linked until its copy is deleted, but never goes back on the bindings.
     const otherLinkedIds = records.map((record) => record.certificateId).filter((id) => !targetIds.has(id));
     const keepsAnotherCertificate =
       bindings.length > 0 &&

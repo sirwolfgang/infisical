@@ -101,7 +101,8 @@ const harness = ({
     name: string;
     destinationConfig: unknown;
     syncOptions: unknown;
-    connection: { app: string; orgId: string; encryptedCredentials?: Buffer };
+    connectionId?: string;
+    connection: { app: string; orgId: string; gatewayId?: string; encryptedCredentials?: Buffer };
   }>;
   // Certificates that are active and not renewed.
   active?: string[];
@@ -805,6 +806,57 @@ describe("Windows Server IIS sync run", () => {
     });
     await expect(
       ldap.factory.syncCertificates(ldap.pkiSync, asMap({ shop: { issued: oldCert, certificateId: "c1" } }))
+    ).rejects.toThrow("uses the same SSL certificate entry as a binding of another sync on this server");
+
+    // The same host behind another gateway is another server.
+    const otherGateway = harness({
+      bindings: [shop],
+      rows: [{ id: "row-1", certificateId: "c1" }],
+      record: { installed: [], bindings: [] },
+      otherSyncs: [
+        { ...otherSync("web-01"), connection: { ...otherSync("web-01").connection, gatewayId: "gateway-2" } }
+      ]
+    });
+    const separate = await otherGateway.factory.syncCertificates(
+      otherGateway.pkiSync,
+      asMap({ shop: { issued: oldCert, certificateId: "c1" } })
+    );
+    expect(separate.uploaded).toBe(1);
+
+    // A sync whose server can't be told is never matched against syncs on other servers.
+    const noHost = harness({
+      bindings: [shop],
+      rows: [{ id: "row-1", certificateId: "c1" }],
+      record: { installed: [], bindings: [] },
+      otherSyncs: [
+        { ...otherSync("web-01"), connection: { app: "winrm", orgId: "org", encryptedCredentials: Buffer.from("{}") } }
+      ]
+    });
+    (noHost.pkiSync as unknown as { connection: { credentials: Record<string, unknown> } }).connection.credentials = {};
+    const unmatched = await noHost.factory.syncCertificates(
+      noHost.pkiSync,
+      asMap({ shop: { issued: oldCert, certificateId: "c1" } })
+    );
+    expect(unmatched.uploaded).toBe(1);
+
+    // A sync on this sync's own connection reaches the same server without reading that connection again.
+    const sameConnection = harness({
+      bindings: [shop],
+      rows: [{ id: "row-1", certificateId: "c1" }],
+      record: { installed: [], bindings: [] },
+      otherSyncs: [
+        {
+          ...otherSync("web-01"),
+          connectionId: "connection",
+          connection: { app: "winrm", orgId: "org", encryptedCredentials: Buffer.from("not json") }
+        }
+      ]
+    });
+    await expect(
+      sameConnection.factory.syncCertificates(
+        sameConnection.pkiSync,
+        asMap({ shop: { issued: oldCert, certificateId: "c1" } })
+      )
     ).rejects.toThrow("uses the same SSL certificate entry as a binding of another sync on this server");
 
     // A connection that can't be read is treated as another server, so it never blocks this sync.
