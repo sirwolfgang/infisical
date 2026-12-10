@@ -45,7 +45,7 @@ export type TStoreSyncResult = {
   createdBindings: number[];
   // Bindings that already existed in IIS with no certificate on them.
   unboundBindings: number[];
-  // Bindings whose HTTP.sys entry held no certificate before this run. Releasing one clears its entry.
+  // Bindings whose HTTP.sys entry held no certificate before this run, so releasing one may clear its entry.
   emptyBindings: number[];
   // Bindings that served a certificate this sync did not install, which this run replaced. The sync puts that
   // certificate back when the binding leaves its settings.
@@ -173,9 +173,10 @@ Write-Output ('${STORE_SYNC_RESULT_MARKER}' + (ConvertTo-Json -InputObject $Resu
 // Step 6, run once after every certificate is in place. Bindings taken out of the sync lose the certificate the
 // sync put on them first, so what they held can be deleted in the same run. Only an entry still holding a
 // certificate this sync installed is touched. It gets back the certificate the sync replaced on it, if that is still
-// in its store. Otherwise an entry another IIS binding still uses (bindings without SNI on one address and port share
-// it) is left as it is, so that binding keeps serving, and any other entry is cleared. A certificate HTTP.sys still
-// serves from that store is kept, and the sync tries again on its next run.
+// in its store. Otherwise the entry is cleared only when a released binding recorded what it held before the sync
+// (empty, or a certificate no longer in its store) and no other IIS binding uses it (bindings without SNI on one
+// address and port share it). An entry with no recorded past is left as it is. Each entry is released once. A
+// certificate HTTP.sys still serves from that store is kept, and the sync tries again on its next run.
 const REMOVE_STEPS = String.raw`
 $Managed = @($In.managed | Where-Object { $_ })
 $release = @($In.release)
