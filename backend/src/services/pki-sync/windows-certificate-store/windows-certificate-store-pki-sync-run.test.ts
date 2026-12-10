@@ -901,7 +901,13 @@ describe("Windows Server IIS sync run", () => {
         {
           ...otherSync("web-01"),
           connectionId: "connection",
-          connection: { app: "winrm", orgId: "org", encryptedCredentials: Buffer.from("not json") }
+          // A gateway read for the other sync that differs from the one this run uses.
+          connection: {
+            app: "winrm",
+            orgId: "org",
+            gatewayId: "stale-gateway",
+            encryptedCredentials: Buffer.from("not json")
+          }
         }
       ]
     });
