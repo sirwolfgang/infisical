@@ -520,7 +520,7 @@ export const windowsCertificateStorePkiSyncFactory = ({
       }
     }
     if (!host) return undefined;
-    // A sync on this sync's own connection takes the route this run connects through, so one connection is one server.
+    // A sync on this sync's own connection takes the route this run connects through.
     const route = sync.connectionId === self.connectionId ? self.connection : connection;
     return `${route.gatewayPoolId ?? route.gatewayId ?? ""}|${host.toLowerCase()}`;
   };
