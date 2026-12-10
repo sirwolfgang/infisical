@@ -102,7 +102,13 @@ const harness = ({
     destinationConfig: unknown;
     syncOptions: unknown;
     connectionId?: string;
-    connection: { app: string; orgId: string; gatewayId?: string; encryptedCredentials?: Buffer };
+    connection: {
+      app: string;
+      orgId: string;
+      gatewayId?: string;
+      gatewayPoolId?: string;
+      encryptedCredentials?: Buffer;
+    };
   }>;
   // Certificates that are active and not renewed.
   active?: string[];
@@ -822,6 +828,53 @@ describe("Windows Server IIS sync run", () => {
       asMap({ shop: { issued: oldCert, certificateId: "c1" } })
     );
     expect(separate.uploaded).toBe(1);
+
+    // The same host through the same gateway, or the same gateway pool, is the same server.
+    for (const route of [{ gatewayId: "gateway-1" }, { gatewayPoolId: "pool-1" }]) {
+      const sameRoute = harness({
+        bindings: [shop],
+        rows: [{ id: "row-1", certificateId: "c1" }],
+        record: { installed: [], bindings: [] },
+        otherSyncs: [{ ...otherSync("web-01"), connection: { ...otherSync("web-01").connection, ...route } }]
+      });
+      Object.assign((sameRoute.pkiSync as unknown as { connection: object }).connection, route);
+      // eslint-disable-next-line no-await-in-loop
+      await expect(
+        sameRoute.factory.syncCertificates(sameRoute.pkiSync, asMap({ shop: { issued: oldCert, certificateId: "c1" } }))
+      ).rejects.toThrow("uses the same SSL certificate entry as a binding of another sync on this server");
+    }
+
+    // Two syncs on one LDAP connection name their own servers, so different hosts are different servers.
+    const ldapPair = (otherHost: string) => {
+      const run = harness({
+        bindings: [shop],
+        rows: [{ id: "row-1", certificateId: "c1" }],
+        record: { installed: [], bindings: [] },
+        otherSyncs: [
+          {
+            ...otherSync("unused"),
+            connectionId: "connection",
+            destinationConfig: { host: otherHost },
+            connection: { app: "ldap", orgId: "org" }
+          }
+        ]
+      });
+      Object.assign(run.pkiSync, {
+        destinationConfig: { store: "My", host: "web-01" },
+        connection: { app: "ldap", orgId: "org", credentials: {} }
+      });
+      return run;
+    };
+    const ldapClash = ldapPair("WEB-01");
+    await expect(
+      ldapClash.factory.syncCertificates(ldapClash.pkiSync, asMap({ shop: { issued: oldCert, certificateId: "c1" } }))
+    ).rejects.toThrow("uses the same SSL certificate entry as a binding of another sync on this server");
+    const ldapApart = ldapPair("web-02");
+    const apart = await ldapApart.factory.syncCertificates(
+      ldapApart.pkiSync,
+      asMap({ shop: { issued: oldCert, certificateId: "c1" } })
+    );
+    expect(apart.uploaded).toBe(1);
 
     // A sync whose server can't be told is never matched against syncs on other servers.
     const noHost = harness({

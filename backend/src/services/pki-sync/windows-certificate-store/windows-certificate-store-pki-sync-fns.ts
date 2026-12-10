@@ -479,10 +479,10 @@ export const windowsCertificateStorePkiSyncFactory = ({
     ...new Set(installed.map((entry) => entry.thumbprint.toUpperCase()))
   ];
 
-  // The server a sync reaches, as the gateway it goes through and the host name: a WinRM connection names the host, and
-  // a sync on an LDAP connection names it itself. Another connection's credentials are still encrypted; one that can't
-  // be read is treated as another server. A server reached under two names, or through a gateway and a pool that holds
-  // it, looks like two servers.
+  // The server a sync reaches, as the gateway or gateway pool it goes through and the host name: a WinRM connection
+  // names the host, and a sync on an LDAP connection names it itself. Two syncs are on one server only when both parts
+  // match, so a server reached under two names or by two routes looks like two servers. Another connection's
+  // credentials are still encrypted; one that can't be read is treated as another server.
   const serverOf = async (
     sync: {
       id: string;
@@ -520,7 +520,9 @@ export const windowsCertificateStorePkiSyncFactory = ({
       }
     }
     if (!host) return undefined;
-    return `${connection.gatewayPoolId ?? connection.gatewayId ?? ""}|${host.toLowerCase()}`;
+    // A sync on this sync's own connection takes the route this run uses, not one read from the replica.
+    const route = sync.connectionId === self.connectionId ? self.connection : connection;
+    return `${route.gatewayPoolId ?? route.gatewayId ?? ""}|${host.toLowerCase()}`;
   };
 
   const syncCertificates = async (
@@ -933,7 +935,7 @@ export const windowsCertificateStorePkiSyncFactory = ({
     // fail, and an unlinked certificate the bindings still use leaves every later run failing to clean it up.
     const bindings = ((pkiSync.syncOptions ?? {}) as Partial<TWindowsCertificateStorePkiSyncOptions>).iisBindings ?? [];
     // Only a certificate the sync still selects (active and not renewed) can replace this one. A renewed, revoked or
-    // expired one stays linked until its copy is deleted, but never goes back on the bindings.
+    // expired one can still be linked while its copy is in the store, but never goes back on the bindings.
     const otherLinkedIds = records.map((record) => record.certificateId).filter((id) => !targetIds.has(id));
     const keepsAnotherCertificate =
       bindings.length > 0 &&
