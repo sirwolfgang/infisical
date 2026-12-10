@@ -102,7 +102,7 @@ When you change the check, prove it can still fail: apply one of these to `windo
 
 - The PowerShell itself. That a certificate a binding serves is never deleted, that a failed swap is rolled back, and that the `.pfx` password file is removed are properties of the script, checked only on a real Windows server.
 - Orders longer than the depth, more than four certificates, more than one store, more than two bindings in one setting, and shared HTTP.sys entries other than Blog's.
-- A certificate another program set (not IIS), which the preflight refuses; another sync listing the same binding; and settings too long for one command. The unit tests and the live check cover these.
+- An SSL entry another program set (not IIS), which the preflight refuses and release leaves alone; another sync listing the same binding; and settings too long for one command. The unit tests and the live check cover these.
 - Whether a certificate that can never install stops cleanup of the others. Keeping or deleting a copy changes no record entry, so the check passes with `keepReplacedCopies` removed; the unit tests and the live check cover it.
 - An admin changing IIS, the store or key permissions by hand between runs.
 - Two jobs for one sync running at once, or a job that outlives `PKI_SYNC_LOCK_TTL_MS`. The check assumes the lock holds.
