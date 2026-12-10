@@ -170,7 +170,7 @@ This sync writes no files, so the only variable available is `{{commonName}}`, t
     A program other than IIS, such as WinRM's HTTPS listener, set the SSL certificate on the binding's IP address and port, or hostname and port. Infisical replaces only certificates IIS set, so it changes nothing. Choose another IP address or port for the binding, or turn on SNI and give it a hostname.
   </Accordion>
   <Accordion title="A binding uses the same SSL certificate entry as another sync">
-    Another sync with the same connection and host lists a binding with the same IP address and port without SNI, or the same hostname and port with SNI. The two syncs would keep replacing each other's certificate, so the sync fails. Take the binding out of one of the syncs.
+    Another Windows Server IIS sync in your organization reaches the same server, through any connection, and lists a binding with the same IP address and port without SNI, or the same hostname and port with SNI. The two syncs would keep replacing each other's certificate, so the sync fails. The error doesn't name the other sync, because it can be in an Application you can't open. Infisical identifies a server by its name as written and the gateway that reaches it, so an IP address and a hostname for the same server, or one server reached through two gateways, count as two servers. Take the binding out of one of the syncs.
   </Accordion>
   <Accordion title="A binding served nothing after the swap">
     Infisical couldn't connect to the binding after switching it, so it put the bindings back. The error names any binding it couldn't put back. Check that the binding's IP address is one the server has and that nothing blocks the port on the server itself.
