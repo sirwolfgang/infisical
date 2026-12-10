@@ -208,7 +208,9 @@ describe("Windows Server IIS scripts", () => {
 
   test("the removal script reads which bindings hold the sync's certificate before it releases any", () => {
     const script = buildStoreRemoveScript({ retire: [], release: [], managed: [] });
-    const read = script.indexOf("$heldManaged[$k] = [bool]($e -and ($Managed -contains $e.Thumb))");
+    const read = script.indexOf(
+      "$heldManaged[$k] = [bool]($e -and $e.AppId -eq $IisAppId -and ($Managed -contains $e.Thumb))"
+    );
     const firstRelease = script.indexOf("for ($i = 0; $i -lt $release.Count; $i++)", read);
     expect(read).toBeGreaterThan(-1);
     expect(firstRelease).toBeGreaterThan(read);

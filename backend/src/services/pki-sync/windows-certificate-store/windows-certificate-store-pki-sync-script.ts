@@ -195,12 +195,16 @@ if (@($release | Where-Object { $_ }).Count -gt 0) {
   }
 }
 # Read before anything is released: bindings without SNI on one address and port share an HTTP.sys entry, so
-# releasing the first would make the rest look as if they never held the sync's certificate.
+# releasing the first would make the rest look as if they never held the sync's certificate. An entry another program
+# set is never released, even when it holds the sync's certificate.
 $heldManaged = @{}
 foreach ($b in $release) {
   if (-not $b) { continue }
   $k = Get-SslKey $b
-  if (-not $heldManaged.ContainsKey($k)) { $e = Get-SslEntry $k; $heldManaged[$k] = [bool]($e -and ($Managed -contains $e.Thumb)) }
+  if (-not $heldManaged.ContainsKey($k)) {
+    $e = Get-SslEntry $k
+    $heldManaged[$k] = [bool]($e -and $e.AppId -eq $IisAppId -and ($Managed -contains $e.Thumb))
+  }
 }
 # Bindings without SNI on one address and port share an entry, so each entry is released once, from what any of its
 # released bindings knows it held before the sync: the certificate to put back, or nothing. When none of them knows,
