@@ -30,7 +30,12 @@ type TBinding = { siteName: string; ipAddress: string; port: number; hostname: s
 const BINDING_SETS: TBinding[][] = [
   [],
   [{ siteName: "shop", ipAddress: "*", port: 443, hostname: "", sni: false }],
-  [{ siteName: "shop", ipAddress: "*", port: 443, hostname: "shop.example.com", sni: true }]
+  [{ siteName: "shop", ipAddress: "*", port: 443, hostname: "shop.example.com", sni: true }],
+  // Shop and Blog's own binding together on Blog's *:443 entry.
+  [
+    { siteName: "shop", ipAddress: "*", port: 443, hostname: "", sni: false },
+    { siteName: "blog", ipAddress: "*", port: 443, hostname: "", sni: false }
+  ]
 ];
 const ACCOUNT_SETS: string[][] = [[], ["IIS_IUSRS"]];
 
@@ -113,7 +118,11 @@ type TInstallInput = {
 };
 type TRemoveInput = {
   retire: { thumbprint: string }[];
-  release: (TBinding & { created: boolean; previous?: { thumbprint: string; store: string } | null })[];
+  release: (TBinding & {
+    created: boolean;
+    previous?: { thumbprint: string; store: string } | null;
+    emptyBefore?: boolean;
+  })[];
   managed: string[];
 };
 
@@ -132,6 +141,7 @@ const simulateInstall = (world: TWorld, input: TInstallInput, fault: TFault) => 
       grantedKeyAccess,
       createdBindings: [],
       unboundBindings: [],
+      emptyBindings: [],
       replacedForeign: [],
       deleted: [],
       stillBound: [],
@@ -148,18 +158,22 @@ const simulateInstall = (world: TWorld, input: TInstallInput, fault: TFault) => 
 
   const createdBindings: number[] = [];
   const unboundBindings: number[] = [];
+  const emptyBindings: number[] = [];
   const replacedForeign: { index: number; thumbprint: string; store: string }[] = [];
   const displaced: string[] = [];
-  const hadCertificate = Object.fromEntries(input.bindings.map((b) => [sslKey(b), Boolean(server.ssl[sslKey(b)])]));
+  const before = Object.fromEntries(input.bindings.map((b) => [sslKey(b), server.ssl[sslKey(b)]]));
   input.bindings.forEach((b, i) => {
     const created = !server.web.includes(webKey(b));
     if (created) {
       server.web.push(webKey(b));
       createdBindings.push(i);
-    } else if (!hadCertificate[sslKey(b)]) unboundBindings.push(i);
-    const previous = server.ssl[sslKey(b)];
-    if (previous && previous !== thumb && !input.managed.includes(previous)) {
-      replacedForeign.push({ index: i, thumbprint: previous, store: "My" });
+    }
+    const was = before[sslKey(b)];
+    if (!was) {
+      emptyBindings.push(i);
+      if (!created) unboundBindings.push(i);
+    } else if (was !== thumb && !input.managed.includes(was)) {
+      replacedForeign.push({ index: i, thumbprint: was, store: "My" });
       displaced.push(sslKey(b));
     }
     server.ssl[sslKey(b)] = thumb;
@@ -176,6 +190,7 @@ const simulateInstall = (world: TWorld, input: TInstallInput, fault: TFault) => 
     grantedKeyAccess,
     createdBindings,
     unboundBindings,
+    emptyBindings,
     replacedForeign,
     deleted: [],
     stillBound: [],
@@ -198,14 +213,25 @@ const simulateRemove = (world: TWorld, input: TRemoveInput, fault: TFault) => {
       Boolean(server.ssl[sslKey(b)] && input.managed.includes(server.ssl[sslKey(b)]))
     ])
   );
+  const previousOf = new Map<string, { thumbprint: string }>();
+  const emptyOf = new Set<string>();
+  input.release.forEach((b) => {
+    if (b.previous && !previousOf.has(sslKey(b))) previousOf.set(sslKey(b), b.previous);
+    if (b.emptyBefore) emptyOf.add(sslKey(b));
+  });
+  const releasedKeys = new Set<string>();
   input.release.forEach((b, i) => {
     const key = sslKey(b);
     if (heldManaged[key]) {
-      // The certificate the sync replaced is in the store it came from, which the sync never deletes from.
-      if (b.previous) {
-        server.ssl[key] = b.previous.thumbprint;
-        world.displaced = world.displaced.filter((entry) => entry !== key);
-      } else if (!usedElsewhere.has(key)) delete server.ssl[key];
+      if (!releasedKeys.has(key)) {
+        releasedKeys.add(key);
+        // The certificate the sync replaced is in the store it came from, which the sync never deletes from.
+        const previous = previousOf.get(key);
+        if (previous) {
+          server.ssl[key] = previous.thumbprint;
+          world.displaced = world.displaced.filter((entry) => entry !== key);
+        } else if (server.ssl[key] && !usedElsewhere.has(key) && emptyOf.has(key)) delete server.ssl[key];
+      }
       if (b.created) server.web = server.web.filter((entry) => entry !== webKey(b));
     }
     released.push(i);
