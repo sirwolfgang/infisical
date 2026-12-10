@@ -117,7 +117,7 @@ On every sync, Infisical asks the Gateway to run these steps on the server over 
 3. Give each account under **Private key access** Read access to the private key, and take back the Read access the sync gave to accounts no longer listed
 4. Switch each binding to the new certificate, creating the binding on its site if it doesn't exist. Any other IIS binding that serves the certificate being replaced switches too.
 5. Connect to each binding and confirm it serves the new certificate
-6. Release any binding taken out of the sync's settings, then delete the certificates the new one replaced and, if **Remove certificates from destination** is on, revoked, expired and unlinked ones, unless a binding still uses one. Infisical skips this step when a certificate failed to install.
+6. Release any binding taken out of the sync's settings, then delete the certificates the new one replaced and, if **Remove certificates from destination** is on, revoked, expired and unlinked ones, unless a binding still uses one. Infisical skips this step when a certificate failed to install, unless it failed because Infisical can't read its private key or the key isn't RSA. Then the step still runs and keeps the copies that certificate would replace.
 
 Bindings without SNI on the same IP address and port share one SSL certificate entry in Windows, so switching, putting back or clearing the certificate of one changes it for every binding on that IP address and port, in any site.
 
