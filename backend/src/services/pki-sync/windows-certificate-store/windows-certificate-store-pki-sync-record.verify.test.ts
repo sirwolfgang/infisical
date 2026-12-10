@@ -11,6 +11,7 @@ import { beforeAll, describe, expect, test, vi } from "vitest";
 
 import { executeWinRMGatewayOperation } from "@app/services/app-connection/winrm";
 
+import { PkiSyncError } from "../pki-sync-errors";
 import { TCertificateMap, TPkiSyncWithCredentials } from "../pki-sync-types";
 import { windowsCertificateStorePkiSyncFactory } from "./windows-certificate-store-pki-sync-fns";
 import { STORE_SYNC_RESULT_MARKER } from "./windows-certificate-store-pki-sync-script";
@@ -20,7 +21,8 @@ vi.mock("@app/services/app-connection/winrm", () => ({ executeWinRMGatewayOperat
 vi.mock("../pki-sync-winrm-target-fns", () => ({
   buildWinRMTarget: vi.fn(async () => ({ credentials: { host: "web-01" }, gatewayId: "gateway" }))
 }));
-vi.mock("@app/services/certificate/certificate-fns", () => ({
+vi.mock("@app/services/certificate/certificate-fns", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@app/services/certificate/certificate-fns")>()),
   generatePkcs12FromCertificate: vi.fn(async () => Buffer.from("pfx"))
 }));
 
@@ -129,7 +131,10 @@ type TRemoveInput = {
   managed: string[];
 };
 
-const reached = { bindingInstalls: 0, bindingReleases: 0 };
+const reached = { bindingInstalls: 0, bindingReleases: 0, removalsWithBindings: 0 };
+
+// A Gateway that dropped the command, which a real run sees as a thrown error.
+const GATEWAY_LOST = "The Gateway stopped the command after 90 seconds.";
 
 // INSTALL_STEPS in windows-certificate-store-pki-sync-script.ts, reduced to what the record depends on. Every
 // certificate on the server that the sync didn't install was set by IIS, so the preflight never refuses one; a
@@ -190,7 +195,7 @@ const simulateInstall = (world: TWorld, input: TInstallInput, fault: TFault) => 
   Object.keys(server.ssl).forEach((key) => {
     if (!configured.has(key) && input.replaces.includes(server.ssl[key])) server.ssl[key] = thumb;
   });
-  if (fault === "installLost") throw new Error("The Gateway stopped the command after 90 seconds.");
+  if (fault === "installLost") throw new Error(GATEWAY_LOST);
   world.displaced = [...new Set([...world.displaced, ...displaced])];
   world.wasEmpty = [...new Set([...world.wasEmpty, ...emptied])];
   return {
@@ -260,7 +265,7 @@ const simulateRemove = (world: TWorld, input: TRemoveInput, fault: TFault) => {
       deleted.push(i);
     }
   });
-  if (fault === "removeLost") throw new Error("The Gateway stopped the command after 90 seconds.");
+  if (fault === "removeLost") throw new Error(GATEWAY_LOST);
   return {
     thumbprint: "",
     imported: false,
@@ -366,10 +371,10 @@ describe("Windows Certificate Store sync record, every order of events", () => {
     }
   } as unknown as Parameters<typeof windowsCertificateStorePkiSyncFactory>[0]);
 
-  // The queue records any thrown error as a failed run, but a TypeError or ReferenceError here means the harness
-  // stopped reaching the code it checks, so it fails the test instead of passing on fewer paths.
+  // The queue records any thrown error as a failed run. Here only a failure the sync reports on purpose, or a dropped
+  // Gateway command, counts as one: anything else means the harness stopped reaching the code it checks.
   const rethrowHarnessError = (error: unknown) => {
-    if (error instanceof TypeError || error instanceof ReferenceError) throw error;
+    if (!(error instanceof PkiSyncError) && !(error instanceof Error && error.message === GATEWAY_LOST)) throw error;
   };
 
   const pkiSyncOf = (w: TWorld) =>
@@ -422,6 +427,7 @@ describe("Windows Certificate Store sync record, every order of events", () => {
           } as unknown as TCertificateMap
         })
         .then(() => {
+          if (BINDING_SETS[w.bindingSet].length) reached.removalsWithBindings += 1;
           w.removeStatus = "succeeded";
         })
         .catch((error: unknown) => {
@@ -656,5 +662,6 @@ describe("Windows Certificate Store sync record, every order of events", () => {
     // A check that never reaches a binding install or release proves nothing about bindings.
     expect(reached.bindingInstalls).toBeGreaterThan(0);
     expect(reached.bindingReleases).toBeGreaterThan(0);
+    expect(reached.removalsWithBindings).toBeGreaterThan(0);
   }, 600_000);
 });

@@ -146,7 +146,7 @@ export const findImportableWindowsStoreCertificateIds = async (
           if (error instanceof NotFoundError) return undefined;
           logger.warn(
             { certificateId: certificate.id, error },
-            "Windows Server IIS sync: could not read a certificate's private key, so it can't replace another"
+            `Windows Server IIS sync: could not read a certificate's private key, so it can't replace another [certificateId=${certificate.id}]`
           );
           return undefined;
         }
